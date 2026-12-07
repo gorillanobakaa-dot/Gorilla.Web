@@ -13,7 +13,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows_sys::Win32::System::JobObjects::*;
@@ -136,8 +136,25 @@ impl Drop for Attributes {
     }
 }
 
-/// The AppContainer's identity, its profile created if it is not there yet.
+/// The AppContainer's identity, its profile created if it is not there yet. One program at a time:
+/// two that register the same profile at once can leave it half made.
 fn identity() -> Result<PSID, String> {
+    let lock = wide(r"Local\gorilla-web.script-sandbox.profile".as_ref());
+    let lock = unsafe { CreateMutexW(null(), 0, lock.as_ptr()) };
+    if lock.is_null() {
+        return Err(failed("profile lock"));
+    }
+    let lock = unsafe { OwnedHandle::from_raw_handle(lock) };
+    // An owner that ended without releasing passes the lock on.
+    if !matches!(unsafe { WaitForSingleObject(lock.as_raw_handle(), 10_000) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+        return Err("another program is still registering the AppContainer profile".into());
+    }
+    let sid = register();
+    unsafe { ReleaseMutex(lock.as_raw_handle()) };
+    sid
+}
+
+fn register() -> Result<PSID, String> {
     let name = wide("gorilla-web.script-sandbox".as_ref());
     let description = wide("gorilla-web: page scripts".as_ref());
     let mut sid = null_mut();
@@ -204,12 +221,13 @@ pub fn spawn(program: &Path, verb: &str, memory: usize) -> Result<(Process, Box<
             ) == 0
             {
                 let error = std::io::Error::last_os_error();
-                // "Not found" while another first run is still registering the profile.
+                // "Not found": the profile is not complete. It is registered again.
                 if error.raw_os_error() != Some(2) || tries == 30 {
                     return Err(format!("start: {error}"));
                 }
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                FreeSid(identity()?);
             }
             let mut process = Process { process: OwnedHandle::from_raw_handle(made.hProcess), _job: job };
             let thread = OwnedHandle::from_raw_handle(made.hThread);
