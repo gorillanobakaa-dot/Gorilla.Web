@@ -50,7 +50,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p web-cli
       - name: It runs and reads a page
         shell: bash
         run: |
@@ -67,4 +67,41 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/gorilla-web
             target/${{ matrix.target }}/release/gorilla-web.exe
+          if-no-files-found: error
+      # The window needs the system's graphics, so on Linux it is not in the static build.
+      - name: Build the window
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p web-window
+      - if: runner.os != 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gorilla-web-window-${{ matrix.name }}
+          path: |
+            target/${{ matrix.target }}/release/gorilla-web-window
+            target/${{ matrix.target }}/release/gorilla-web-window.exe
+          if-no-files-found: error
+
+  # The window on Linux, opened on a virtual screen.
+  window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y xvfb libgl1-mesa-dri libgl1 libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+      - run: cargo build --release --locked -p web-window
+      - name: It opens, reads a page and leaves
+        run: |
+          xvfb-run -a target/release/gorilla-web-window --smoke https://example.com | tee smoke.txt
+          grep "^OK .*Example Domain" smoke.txt
+          target/release/gorilla-web-window sandbox-check
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gorilla-web-window-linux-amd64
+          path: target/release/gorilla-web-window
           if-no-files-found: error

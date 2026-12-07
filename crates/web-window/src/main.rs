@@ -9,7 +9,7 @@ use eframe::egui::{self, Key, RichText};
 use web_core::{Block, Kind, Options, DEFAULT_PROVIDER, LINK_START};
 use web_policy::{Failure, Status};
 use web_view::{
-    block, clean, failure_page, looks_like_address, open_outside, outside_address, romanian, start, Action, Done, Page, Words,
+    block, clean, failure_page, looks_like_address, open_outside, romanian, start, Action, Done, Page, Words,
 };
 
 const RESULTS: usize = 10;
@@ -45,7 +45,7 @@ enum Part {
 /// Splits a line at the marks of `web-extract`. Only a marked `[n]` with a known number is a link.
 fn parts(line: &str, links: usize) -> Vec<Part> {
     let mut out = Vec::new();
-    let mut plain = |text: &str, out: &mut Vec<Part>| {
+    let plain = |text: &str, out: &mut Vec<Part>| {
         let text = clean(text);
         if !text.is_empty() {
             out.push(Part::Text(text));
@@ -351,18 +351,16 @@ impl App {
         let context = ui.ctx().clone();
         self.arrived();
         self.keys(&context);
-        self.hovered.clear();
         egui::Panel::top("bar").show(ui, |ui| self.bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
+        // Filled while the page is drawn, shown with the next frame.
+        let before = std::mem::take(&mut self.hovered);
         let mut chosen = None;
         // The page is taken out while it is drawn, so that drawing can change the rest.
         let empty = Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), top: 0, again: None };
         let page = std::mem::replace(&mut self.shown.page, empty);
         let serial = self.shown.serial;
-        // The status line is added before the page takes the rest, and filled after it, when the
-        // link under the pointer is known.
-        let height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
-        let room = (ui.available_height() - height).max(0.0);
-        ui.allocate_ui(egui::vec2(ui.available_width(), room), |ui| {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(serial).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(WIDEST));
                 // The address first: a page chooses its own title.
@@ -378,7 +376,9 @@ impl App {
             });
         });
         self.shown.page = page;
-        self.status(ui);
+        if self.hovered != before {
+            context.request_repaint();
+        }
         if let Some(action) = chosen {
             if self.loading.is_none() {
                 self.act(action, &context);
@@ -446,6 +446,11 @@ fn main() -> ExitCode {
         "Gorilla.Web",
         options,
         Box::new(move |creation| {
+            // The stock text is faint for reading whole pages.
+            creation.egui_ctx.all_styles_mut(|style| {
+                let shade = if style.visuals.dark_mode { 205 } else { 35 };
+                style.visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(shade);
+            });
             let mut app = App::new(romanian, smoke);
             if let Some(action) = App::typed(&words.join(" ")) {
                 app.act(action, &creation.egui_ctx);

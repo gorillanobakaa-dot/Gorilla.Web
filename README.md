@@ -32,6 +32,21 @@ Before a number is opened, the line above shows where it leads. Codes in a page 
 would obey are dropped. Menus and other page furniture are left out, with their links. There are no
 pictures, forms or sign-ins.
 
+## Window
+
+`gorilla-web-window` is a second program, for people: one bar for an address or words, Back,
+Forward, Reload, and the page as text with clickable links. `gorilla-web-window example.com` opens
+there. Hovering a link shows where it leads; a right click saves it to Downloads or opens it in your
+usual browser. Alt with the left or right arrow goes back and forward, F5 reloads, Ctrl+L goes to
+the bar, Ctrl with + or - changes the size, Esc stops loading. `GORILLA_WEB_LANG=ro` gives Romanian.
+
+It draws with OpenGL 2.0 or newer; without it, it says so and names `gorilla-web open`. It saves no
+history, cookies or settings (pages go to the same cache as for the commands). Like the terminal
+view it is a person's tool, so it also asks `naver`. There are no pictures, forms or downloads
+without your click. Right-to-left writing (Arabic, Hebrew) is shown wrongly: letters unjoined and in
+the wrong order; use `fetch` or the terminal view for it. It is larger than `gorilla-web` (about 15 MB on Windows) and, on Linux, needs
+the system's graphics libraries, so it is not part of the static build.
+
 ## Token limit
 
 No model tokenizer is bundled. Counts are an **estimate** (`estimate-v1`, meant to run high) of
@@ -214,6 +229,7 @@ system DNS resolver.
 | `scraper`, `html5ever`, `ego-tree` | HTML parsing | Local code. |
 | `rquickjs`, QuickJS NG | runs page scripts | Local code (C, compiled in). The code it runs comes from the page; what that asks for is limited as above, and each site asked learns the request. |
 | `windows-sys`, `libc` | restricting the script process | Local code; the operating system enforces it. |
+| `eframe`, `egui`, `winit`, `glow` (window only) | window and drawing | Local code; the system's graphics driver draws. Its fonts (OFL, Ubuntu font license) are compiled in. |
 | search engines | results | Each engine asked learns the query and the address; Bing is Microsoft, Google is Google, Naver is in South Korea, Seznam in Czechia. |
 | Open-Meteo | weather | Learns the place asked about and the address. |
 | `url`, `encoding_rs`, `serde`, `serde_json`, compression crates | formats | Local code. |
@@ -224,7 +240,7 @@ The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run). 
 
 ## Not in this version
 
-A graphical window, PDF and images, cookies
+Pictures and forms in the window, PDF and images, cookies
 and sessions, forms, HTTP/3, relevance ranking and duplicate removal inside a page, the persistent
 index, a `--stdio` agent protocol, and wiring into Fieldkit.
 
@@ -239,8 +255,8 @@ cd Gorilla.Web
 cargo build --release --locked
 ```
 
-The program is `target/release/gorilla-web` (`gorilla-web.exe` on Windows). It is one file: copy it
-anywhere. `cargo test --release --locked` runs the tests; GitHub runs both on Windows, Linux and
+The programs are `target/release/gorilla-web` and `gorilla-web-window` (with `.exe` on Windows). Each
+is one file: copy it anywhere. `cargo build --release --locked -p web-cli` builds only the first. `cargo test --release --locked` runs the tests; GitHub runs both on Windows, Linux and
 an Intel Mac for every change (`.github/workflows/ci.yml`).
 
 With Fieldkit: `fieldkit emerge run emerge/gorilla-web.yaml --var src=<this folder>`, and
@@ -262,4 +278,5 @@ under the same license. The libraries it contains keep their own licenses, liste
 
 `crates/web-policy` (codes, URL and address rules), `web-net` (the only code that connects),
 `web-extract` (HTML to blocks), `web-js` (script engine, DOM and its restricted process), `web-budget` (token limit, cursors), `web-search` (providers),
-`web-core` (fetch, search, more), `web-cli` (the program). `fixtures/` holds written test pages.
+`web-core` (fetch, search, more), `web-view` (what both views share), `web-cli` (the program),
+`web-window` (the window). `fixtures/` holds written test pages.
