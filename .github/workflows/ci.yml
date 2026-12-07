@@ -57,6 +57,7 @@ jobs:
           cd target/${{ matrix.target }}/release
           ./gorilla-web --version
           ./gorilla-web fetch https://example.com --js off
+          ./gorilla-web sandbox-check
       - name: The terminal view opens, reads a page and leaves
         if: runner.os != 'Windows'
         run: python3 tests/terminal_view.py target/${{ matrix.target }}/release/gorilla-web

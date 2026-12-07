@@ -66,9 +66,28 @@ use only the page's own site (a guess from the host name, without the public suf
 `--third-party` is given, which keeps most analytics and advertising out. With
 `--allow-private`, private addresses open up only for the page's own host.
 
-**The limits are not a sandbox.** QuickJS is C code running inside this program's process, with
-your user's rights. A bug in it that a hostile page can reach would not be contained. For pages
-you do not trust, use `--js off`. A separate, restricted process is not built yet.
+### The script process
+
+QuickJS is C code, so it does not run in the program's own process. The program starts itself again,
+with no environment variables of yours, and that child holds the engine and the page. It asks the
+parent for every address; the parent applies the network rules. If the child cannot be restricted,
+scripts are not run. `gorilla-web sandbox-check` makes the child try four things and prints what
+your system did.
+
+| System | The child cannot | Still possible |
+|-|-|-|
+| Windows (AppContainer without capabilities, job object) | use the network, including this computer's own ports; read or write your files; start programs; use the clipboard; reach other windows; use more than 1 GiB | read what Windows lets every AppContainer read (system files, parts of the registry); use processor time until the time limits |
+| Linux, x86-64 and ARM64 (seccomp filter) | open any file, socket, process or thread; signal or trace other processes; use more than 1 GiB of address space | compute, and write to the two pipes it was given; the kernel's own bugs in the allowed calls |
+| macOS (`sandbox_init`, a profile that denies everything) | open files or connections, start programs | what the profile cannot deny; Apple calls this interface deprecated, and it may disappear |
+| Others | nothing is run | |
+
+On Windows the first run registers an AppContainer profile named `gorilla-web.script-sandbox` for
+your user: a folder under `%LOCALAPPDATA%\Packages` and a registry entry, which stay after the
+program is removed.
+
+This lowers what a flaw in the engine can do; it is not a proof. The HTML parser, the text
+extraction and the network code stay in the main process (Rust). For pages you do not trust,
+`--js off` runs no script at all.
 
 A captcha or bot check is detected before any script runs, and its script is not run. This
 includes Google's "enable JavaScript" page.
@@ -194,6 +213,7 @@ system DNS resolver.
 | `rustls`, `ring`, `webpki-roots` | TLS | Local code. Mozilla's root list decides who is trusted; it changes only with a rebuild. |
 | `scraper`, `html5ever`, `ego-tree` | HTML parsing | Local code. |
 | `rquickjs`, QuickJS NG | runs page scripts | Local code (C, compiled in). The code it runs comes from the page; what that asks for is limited as above, and each site asked learns the request. |
+| `windows-sys`, `libc` | restricting the script process | Local code; the operating system enforces it. |
 | search engines | results | Each engine asked learns the query and the address; Bing is Microsoft, Google is Google, Naver is in South Korea, Seznam in Czechia. |
 | Open-Meteo | weather | Learns the place asked about and the address. |
 | `url`, `encoding_rs`, `serde`, `serde_json`, compression crates | formats | Local code. |
@@ -204,7 +224,7 @@ The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run). 
 
 ## Not in this version
 
-A restricted process for scripts, the human terminal browser (or any GUI), PDF and images, cookies
+A graphical window, PDF and images, cookies
 and sessions, forms, HTTP/3, relevance ranking and duplicate removal inside a page, the persistent
 index, a `--stdio` agent protocol, and wiring into Fieldkit.
 
@@ -241,5 +261,5 @@ under the same license. The libraries it contains keep their own licenses, liste
 ## Layout
 
 `crates/web-policy` (codes, URL and address rules), `web-net` (the only code that connects),
-`web-extract` (HTML to blocks), `web-js` (script engine and DOM), `web-budget` (token limit, cursors), `web-search` (providers),
+`web-extract` (HTML to blocks), `web-js` (script engine, DOM and its restricted process), `web-budget` (token limit, cursors), `web-search` (providers),
 `web-core` (fetch, search, more), `web-cli` (the program). `fixtures/` holds written test pages.

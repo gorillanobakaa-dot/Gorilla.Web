@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "web-budget"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "web-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "crossterm",
  "serde_json",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "web-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "web-extract"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "scraper",
  "serde",
@@ -1827,18 +1827,21 @@ dependencies = [
 
 [[package]]
 name = "web-js"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ego-tree",
+ "libc",
  "rquickjs",
  "scraper",
+ "serde",
  "serde_json",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "web-net"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "encoding_rs",
  "reqwest",
@@ -1852,14 +1855,14 @@ dependencies = [
 
 [[package]]
 name = "web-policy"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "url",
 ]
 
 [[package]]
 name = "web-search"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "scraper",
  "serde_json",

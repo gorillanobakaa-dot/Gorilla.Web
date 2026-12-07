@@ -1,11 +1,12 @@
-//! Runs a page's scripts: `web-js` executes, this module fetches what they ask for through the
+//! Runs a page's scripts: `web-js` executes them in a restricted process, this module fetches what they ask for through the
 //! same network policy as everything else, within fixed counts, sizes and times.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use url::Url;
-use web_js::{Limits, Script, Session};
+use web_js::sandbox::Sandboxed as Session;
+use web_js::{Limits, Script};
 use web_net::{Client, Page};
 use web_policy::Failure;
 
