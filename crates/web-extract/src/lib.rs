@@ -40,6 +40,19 @@ pub struct Extracted {
 /// With `number_links`, each link is followed by `[n]` in the text and `links` holds the
 /// address of each number, as lynx does.
 pub fn extract(html: &str, base: &Url, number_links: bool) -> Extracted {
+    read(html, base, number_links, false)
+}
+
+/// Where a link's text starts, in `extract_marked`; its end is the `[n]` that follows.
+pub const LINK_START: char = '\0';
+
+/// As `extract` with numbered links, and `LINK_START` before the text of each, for a view that
+/// shows the text itself as the link.
+pub fn extract_marked(html: &str, base: &Url) -> Extracted {
+    read(html, base, true, true)
+}
+
+fn read(html: &str, base: &Url, number_links: bool, mark_links: bool) -> Extracted {
     let document = Html::parse_document(html);
     let select = |css: &str| {
         let selector = Selector::parse(css).expect("static selector");
@@ -62,7 +75,7 @@ pub fn extract(html: &str, base: &Url, number_links: bool) -> Extracted {
     });
     let root = main.or_else(|| select("body").first().copied()).unwrap_or_else(|| document.root_element());
 
-    let mut walker = Walker { base, number_links, out: Extracted { title, main_only: main.is_some(), ..Default::default() }, inline: String::new() };
+    let mut walker = Walker { base, number_links, mark_links, out: Extracted { title, main_only: main.is_some(), ..Default::default() }, inline: String::new() };
     walker.children(root);
     walker.flush();
     walker.out
@@ -70,7 +83,7 @@ pub fn extract(html: &str, base: &Url, number_links: bool) -> Extracted {
 
 /// Plain text (and JSON, markdown) as one block per blank-line separated paragraph.
 pub fn plain(text: &str, code: bool) -> Extracted {
-    let text = text.replace("\r\n", "\n");
+    let text = text.replace("\r\n", "\n").replace(LINK_START, "");
     let blocks = text
         .split("\n\n")
         .map(|p| p.trim_matches('\n'))
@@ -125,6 +138,7 @@ fn is_furniture(element: ElementRef) -> bool {
 struct Walker {
     base: Url,
     number_links: bool,
+    mark_links: bool,
     out: Extracted,
     inline: String,
 }
@@ -257,6 +271,10 @@ impl Walker {
                 if let (true, Some(number)) = (self.number_links, number) {
                     let end = out.trim_end().len();
                     out.insert_str(end, &format!("[{number}]"));
+                    if self.mark_links {
+                        let first = start + (out[start..].len() - out[start..].trim_start().len());
+                        out.insert(first, LINK_START);
+                    }
                 }
             }
             "p" | "div" | "li" | "dt" | "dd" => {
@@ -468,6 +486,15 @@ mod tests {
         let base = Url::parse("https://example.com/").unwrap();
         let numbered = extract("<p><a href=/a>one</a>, <a href=/b>two</a>, <a href=/a>one</a></p>", &base, true);
         assert_eq!(numbered.blocks[0].text, "one[1], two[2], one[1]");
+    }
+
+    #[test]
+    fn a_page_cannot_forge_a_link_mark() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let page = extract_marked("<p>a\0b &#0; <a href=/x> here </a> c[1]</p><pre>\0d</pre>", &base);
+        let all: String = page.blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(all.matches(LINK_START).count(), 1, "{all:?}");
+        assert!(all.contains("\0here[1]"), "{all:?}");
     }
 
     #[test]

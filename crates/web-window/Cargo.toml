@@ -1,0 +1,19 @@
+[package]
+name = "web-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+web-core = { path = "../web-core" }
+web-policy = { path = "../web-policy" }
+web-view = { path = "../web-view" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[[bin]]
+name = "gorilla-web-window"
+path = "src/main.rs"

@@ -1,0 +1,11 @@
+[package]
+name = "web-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt"] }
+web-core = { path = "../web-core" }
+web-policy = { path = "../web-policy" }

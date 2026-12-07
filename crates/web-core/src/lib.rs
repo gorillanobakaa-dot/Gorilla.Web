@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
-pub use web_extract::{Block, Kind};
+pub use web_extract::{Block, Kind, LINK_START};
 use web_net::{Client, Limits, Page};
 pub use web_net::DEFAULT_USER_AGENT;
 use web_policy::{Failure, Policy, Status};
@@ -62,6 +62,8 @@ const CACHE_ENTRIES: usize = 200;
 pub struct Options {
     /// Number links in the text and append their addresses after the content.
     pub links: bool,
+    /// With `links`: also mark where each link's text starts (see `LINK_START`).
+    pub mark_links: bool,
     /// fetch: also write the body as received to this local file (never to the response).
     pub save_body: Option<PathBuf>,
     pub allow_private: bool,
@@ -86,6 +88,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             links: false,
+            mark_links: false,
             save_body: None,
             allow_private: false,
             user_agent: DEFAULT_USER_AGENT.to_string(),
@@ -150,7 +153,7 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
 
     let html = is_html(&page);
     let mut extracted = if html {
-        web_extract::extract(&page.body, &page.final_url, options.links)
+        text_of(&page.body, &page.final_url, options)
     } else {
         web_extract::plain(&page.body, page.content_type.contains("json") || page.content_type.contains("xml"))
     };
@@ -174,7 +177,7 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
             let done = script::render(&client, page, options).await?;
             page = done.page;
             script_notes = done.notes;
-            let after = web_extract::extract(&done.html, &page.final_url, options.links);
+            let after = text_of(&done.html, &page.final_url, options);
             let (before, now) = (length(&extracted.blocks), length(&after.blocks));
             if now < 600 {
                 let lower = done.html.to_ascii_lowercase();
@@ -227,6 +230,14 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
         document.id = save(&document, None);
     }
     Ok(document)
+}
+
+fn text_of(html: &str, base: &Url, options: &Options) -> web_extract::Extracted {
+    if options.links && options.mark_links {
+        web_extract::extract_marked(html, base)
+    } else {
+        web_extract::extract(html, base, options.links)
+    }
 }
 
 fn is_html(page: &Page) -> bool {
