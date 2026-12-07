@@ -9,6 +9,11 @@ use url::Url;
 use web_net::{Client, Page};
 use web_policy::{Failure, Status};
 
+mod weather;
+pub mod words;
+
+pub use weather::OpenMeteo;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub title: String,
@@ -29,23 +34,44 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     /// Who receives the query.
     fn operator(&self) -> &'static str;
+    /// False when it has nothing to say about such a query, and is not asked.
+    fn fits(&self, _query: &Query) -> bool {
+        true
+    }
     fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a>;
 }
 
 pub const DEFAULT_PROVIDER: &str = "auto";
-/// The order `auto` asks in. Bing is last: its results were weak when tried. Google is not here:
-/// it answers with a bot check, so asking it only tells it the query.
-pub const ENGINES: &[&str] = &["duckduckgo", "brave", "seznam", "marginalia", "wikipedia", "bing"];
+/// The engines `auto` asks. A group is asked at the same time; the next one only when there are
+/// too few results. Each engine asked learns the query, so the last group, small or run by
+/// volunteers, is left alone when it is not needed. `open-meteo` is asked only for the weather of
+/// a place, and is then the whole answer. Google is not here: it answers with a bot check.
+pub const GROUPS: &[&[&str]] = &[&["open-meteo"], &["duckduckgo", "brave", "naver", "bing", "seznam"], &["wikipedia", "marginalia"]];
+
+/// The place of an engine in `GROUPS`: earlier ones come first among equal results.
+pub fn rank(name: &str) -> usize {
+    GROUPS.iter().copied().flatten().position(|n| *n == name).unwrap_or(usize::MAX)
+}
+
 /// Engines whose answer is kept whole when it is about the query. From the others, `auto` keeps
 /// only the results that share enough words with it.
-pub const KEPT_WHOLE: &[&str] = &["duckduckgo", "brave"];
+pub const KEPT_WHOLE: &[&str] = &["open-meteo", "duckduckgo", "brave"];
+/// Asked only for a person in the terminal view, and not selectable by name: the `robots.txt` of
+/// Naver forbids retrieval for language models.
+pub const PEOPLE_ONLY: &[&str] = &["naver"];
+/// Engines worth waiting for when a quicker, weaker one has answered.
+pub const STRONG: &[&str] = &["open-meteo", "duckduckgo", "brave", "naver"];
+/// The engine that answers the question itself, not with pages about it.
+pub const ANSWERS: &str = "open-meteo";
 pub const PROVIDERS: &[&str] =
-    &["auto", "duckduckgo", "brave", "seznam", "marginalia", "wikipedia", "bing", "google", "stackoverflow"];
+    &["auto", "duckduckgo", "brave", "seznam", "marginalia", "wikipedia", "bing", "google", "stackoverflow", "open-meteo"];
 
 pub fn provider(id: &str) -> Option<Box<dyn Provider>> {
     Some(match id {
         "duckduckgo" => Box::new(DuckDuckGo),
         "brave" => Box::new(Brave),
+        "open-meteo" => Box::new(OpenMeteo),
+        "naver" => Box::new(Naver),
         "seznam" => Box::new(Seznam),
         "marginalia" => Box::new(Marginalia),
         "wikipedia" => Box::new(Wikipedia),
@@ -214,6 +240,58 @@ impl Provider for Brave {
     }
 }
 
+/// A Korean engine with an index of its own, also for other languages.
+pub struct Naver;
+
+/// Class names are generated; `data-nlog-area` ends in `.w.link` on the links of a web result:
+/// a date, the title and the description, each a link to the same page.
+pub fn parse_naver(html: &str, limit: usize) -> Vec<Hit> {
+    /// Read aloud after each link: "a new window opens".
+    const ASIDE: &str = "새 창 열림";
+    let document = Html::parse_document(html);
+    let links = Selector::parse("a[data-nlog-area$='.w.link'][href]").expect("static selector");
+    let mut results: Vec<(Url, Vec<String>)> = Vec::new();
+    for link in document.select(&links) {
+        let Some(url) = link.value().attr("href").and_then(|h| Url::parse(h).ok()) else { continue };
+        let text = squeeze(&text_of(Some(link)).replace(ASIDE, " "));
+        if text.is_empty() {
+            continue;
+        }
+        match results.last_mut() {
+            Some((last, texts)) if *last == url => texts.push(text),
+            _ => results.push((url, vec![text])),
+        }
+    }
+    dedup(
+        results.into_iter().filter_map(|(url, texts)| {
+            let (dates, texts): (Vec<_>, Vec<_>) = texts.into_iter().partition(|t| t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ' '));
+            let title = texts.first()?.clone();
+            // The date says how old an answer is.
+            let about = dates.into_iter().take(1).chain(texts.into_iter().skip(1).filter(|t| *t != title).take(1)).collect::<Vec<_>>().join(" ");
+            hit(title, &url, about)
+        }),
+        limit,
+    )
+}
+
+impl Provider for Naver {
+    fn id(&self) -> &'static str {
+        "naver"
+    }
+    fn operator(&self) -> &'static str {
+        "Naver (search.naver.com)"
+    }
+    fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let url = with_query("https://search.naver.com/search.naver", &[("where", "web"), ("query", &query.words)]);
+            let page = client.get(&url).await?;
+            check(&page)?;
+            let hits = parse_naver(&page.body, query.limit);
+            if hits.is_empty() { empty(&page) } else { Ok(hits) }
+        })
+    }
+}
+
 /// A Czech engine with an index of its own, also for other languages.
 pub struct Seznam;
 
@@ -246,7 +324,7 @@ impl Provider for Seznam {
     }
     fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
         Box::pin(async move {
-            let page = client.get(&with_query("https://search.seznam.cz/", &[("q", &query.words)])).await?;
+            let page = client.get(&with_query("https://search.seznam.cz/", &[("q", &words::telling(&query.words))])).await?;
             check(&page)?;
             let hits = parse_seznam(&page.body, query.limit);
             if hits.is_empty() { empty(&page) } else { Ok(hits) }
@@ -256,14 +334,6 @@ impl Provider for Seznam {
 
 /// The search of the encyclopedia itself, through its public API.
 pub struct Wikipedia;
-
-/// Romanian when the query shows it, else English.
-pub fn wikipedia_language(words: &str) -> &'static str {
-    let words = words.to_lowercase();
-    let romanian = words.contains(['ă', 'ș', 'ț', 'ş', 'ţ', 'â', 'î'])
-        || words.split_whitespace().any(|w| matches!(w, "pentru" | "unde" | "sunt" | "cand" | "cine" | "din" | "vremea" | "maine" | "reteta"));
-    if romanian { "ro" } else { "en" }
-}
 
 pub fn parse_wikipedia(json: &str, language: &str, limit: usize) -> Option<Vec<Hit>> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -289,10 +359,10 @@ impl Provider for Wikipedia {
     }
     fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
         Box::pin(async move {
-            let (language, size) = (wikipedia_language(&query.words), query.limit.to_string());
+            let (language, size) = (words::language(&query.words), query.limit.to_string());
             let url = with_query(
                 &format!("https://{language}.wikipedia.org/w/api.php"),
-                &[("action", "query"), ("list", "search"), ("format", "json"), ("srlimit", &size), ("srsearch", &query.words)],
+                &[("action", "query"), ("list", "search"), ("format", "json"), ("srlimit", &size), ("srsearch", &words::telling(&query.words))],
             );
             let page = client.get(&url).await?;
             check(&page)?;
@@ -337,7 +407,7 @@ impl Provider for Marginalia {
     }
     fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
         Box::pin(async move {
-            let url = with_query("https://old-search.marginalia.nu/search", &[("query", &query.words)]);
+            let url = with_query("https://old-search.marginalia.nu/search", &[("query", &words::telling(&query.words))]);
             let mut page = client.get(&url).await?;
             check(&page)?;
             // "Wait a moment" page: do what it asks, once. Wait, then follow its own link.
@@ -547,17 +617,31 @@ mod tests {
     }
 
     #[test]
+    fn naver_joins_the_links_of_one_result() {
+        let link = |area: &str, url: &str, text: &str| format!(r#"<a data-nlog-area="urB_coR.w.{area}" href="{url}"><b>{text}</b><span>새 창 열림</span></a>"#);
+        let page = link("brand", "https://a.example/", "A")
+            + &link("link", "https://a.example/x", "2026.07.19.")
+            + &link("link", "https://a.example/x", "Who won?")
+            + &link("link", "https://a.example/x", "Spain won.")
+            + &link("link", "https://b.example/", "Only a title")
+            + r#"<a data-nlog-area="ad.link" href="https://shop.example/">ad</a>"#;
+        let hits = parse_naver(&page, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].title.as_str(), hits[0].snippet.as_str(), hits[0].url.as_str()), ("Who won?", "2026.07.19. Spain won.", "https://a.example/x"));
+        assert_eq!((hits[1].title.as_str(), hits[1].snippet.as_str()), ("Only a title", ""));
+    }
+
+    #[test]
     fn wikipedia_names_the_article() {
         let json = r#"{"query":{"search":[{"title":"Who? What","snippet":"a <span class=\"searchmatch\">b</span> &amp; c"}]}}"#;
         let hits = parse_wikipedia(json, "en", 5).unwrap();
         assert_eq!((hits[0].url.as_str(), hits[0].snippet.as_str()), ("https://en.wikipedia.org/wiki/Who%3F_What", "a b & c"));
         assert_eq!(parse_wikipedia("{}", "en", 5), None);
-        assert_eq!((wikipedia_language("rețetă sarmale"), wikipedia_language("health care")), ("ro", "en"));
     }
 
     #[test]
     fn every_listed_engine_exists() {
-        for name in PROVIDERS.iter().filter(|n| **n != DEFAULT_PROVIDER).chain(ENGINES).chain(KEPT_WHOLE) {
+        for name in PROVIDERS.iter().filter(|n| **n != DEFAULT_PROVIDER).chain(GROUPS.iter().copied().flatten()).chain(KEPT_WHOLE).chain(STRONG) {
             assert_eq!(provider(name).map(|p| p.id()), Some(*name));
         }
     }

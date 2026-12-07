@@ -25,8 +25,8 @@ Exit code 0 means content, 1 means a status code and a short reason.
 
 `gorilla-web open`, or `gorilla-web` alone in a terminal, shows pages as text with one line to type
 in: words search the web, an address opens a page, a number opens that link, `d5` saves link 5 in
-Downloads, `/word` finds in the page, `q` leaves. `F1` lists the keys. The text is Romanian or
-English, after the system's language.
+Downloads, `/word` finds in the page, `b` opens the page or search in your usual browser, `q`
+leaves. `F1` lists the keys. The text is English; `GORILLA_WEB_LANG=ro` makes it Romanian.
 
 Before a number is opened, the line above shows where it leads. Codes in a page that a terminal
 would obey are dropped. Menus and other page furniture are left out, with their links. There are no
@@ -122,11 +122,22 @@ further. It never changes identity after a refusal and never uses a crawler's na
 
 ## Search
 
-Engines are asked directly, with no account, key or service in between. The default `auto` asks
-them in this order until it has 5 results about the query (or the number asked for, if less), joins
-the results and names the engines that failed: `duckduckgo`, `brave`, `seznam`, `marginalia`,
-`wikipedia`, `bing`. **Each engine asked sees the query, your IP
-address and the user agent.** `--provider NAME` asks only that one.
+Engines are asked directly, with no account, key or service in between. The default `auto` asks a
+group of engines **at the same time**, joins the results and names the engines that failed:
+
+1. `open-meteo`, only for the weather of a place ("weather in London now", "vremea mâine la Cluj").
+   It answers with numbers, and nobody else is asked.
+2. `duckduckgo`, `brave`, `bing`, `seznam`, and `naver` for a person in the terminal view.
+3. `wikipedia`, `marginalia`, only when there are fewer than 5 results about the query (or the
+   number asked for, if less).
+
+Slow engines get 0.7 seconds more once there are enough results with a good engine among them, and
+3 seconds more after the first result. **Each engine asked sees the query, your IP address and the
+user agent**; asking at the same time is faster and tells more of them. `--provider NAME` asks only
+that one.
+
+`naver` is asked only for searches a person types in the terminal view. Its `robots.txt` forbids
+retrieval for language models, so `gorilla-web search` does not ask it, not even by name.
 
 A captcha or refusal is not solved or bypassed; that engine is then left alone for 30 minutes.
 Searches to one engine are at least 3 seconds apart, and the same search within 15 minutes is
@@ -141,24 +152,26 @@ word count, not a judgment of quality.
 |-|-|
 | `duckduckgo` | good results (person, news), then `CAPTCHA_REQUIRED` after a few searches |
 | `brave` | answers, but puts almost every result behind its own "Check this link" page, which is not passed: about one usable result; also `RATE_LIMITED` |
-| `seznam` | a Czech engine with its own index; answered all of about 20 searches. Good for people, medicine and programming, weak for Romanian local questions, and it prefers Czech pages. Advertisements are left out |
+| `naver` (terminal view only) | a Korean engine; answered every search. Good and recent in English, weaker for Romanian local questions |
+| `seznam` | a Czech engine with its own index; answered all of about 40 searches. Good for people, medicine and programming, weak for Romanian local questions, and it prefers Czech pages. Advertisements are left out |
+| `open-meteo` | public API, no key; temperature, wind, sky and three days for a named place. Free for non-commercial use, data under CC BY 4.0 |
 | `marginalia` | real results for programming and some general queries; nothing recognized for a Romanian one |
 | `wikipedia` | public API; articles only, Romanian when the query looks Romanian, else English |
-| `bing` | answers with pages unrelated to the query |
+| `bing` | changes: good pages for most of one series of ten searches, unrelated ones for most of another. The unrelated ones are dropped |
 | `google` (only by name) | `JS_REQUIRED`; its script page is a bot check, so nothing is obtained. Not worked around |
 | `stackoverflow` (only by name) | public API, real results; long queries often find nothing |
 
-Of 10 different searches 9 gave results about the query, in 1 to 4 seconds. In 8 of the 10, `duckduckgo`
-asked for a captcha and `brave` was limiting; 7 of those 8 gave results, and one (pharmacies open at
-night in a Romanian city) gave none. Sharing words is not being right: a search for the latest Python
-release gave old ones. Local
-questions and news in Romanian are the weak part.
+A last series of 10 everyday questions without `naver`, four of them in Romanian,
+took 0.3 to 4 seconds each. By their first titles, 9 had results about the question; the price of
+petrol in Romania had weak ones. An earlier series was worse, because Bing answered it with
+unrelated pages. Sharing words is not being right: read the page before relying on it.
 
 The RSS searches of Bing and Google News also answer, but their text allows only personal feed
 readers, so they are not used.
 
-Terms of automated use were not reviewed. The `robots.txt` of Brave and of Seznam disallow
-their result pages for crawlers; this program sends one request for one search and opens no result.
+Terms of automated use were not reviewed, except as said above for Naver and Open-Meteo. The
+`robots.txt` of Brave, Bing, Seznam, Marginalia and Naver disallow their result pages for crawlers;
+this program sends one request to an engine for one search and opens no result.
 No third-party parser code was copied; the parsers are written here.
 
 ## Local data
@@ -181,7 +194,8 @@ system DNS resolver.
 | `rustls`, `ring`, `webpki-roots` | TLS | Local code. Mozilla's root list decides who is trusted; it changes only with a rebuild. |
 | `scraper`, `html5ever`, `ego-tree` | HTML parsing | Local code. |
 | `rquickjs`, QuickJS NG | runs page scripts | Local code (C, compiled in). The code it runs comes from the page; what that asks for is limited as above, and each site asked learns the request. |
-| search engines | results | Each engine asked learns the query and the address; Bing is Microsoft, Google is Google. |
+| search engines | results | Each engine asked learns the query and the address; Bing is Microsoft, Google is Google, Naver is in South Korea, Seznam in Czechia. |
+| Open-Meteo | weather | Learns the place asked about and the address. |
 | `url`, `encoding_rs`, `serde`, `serde_json`, compression crates | formats | Local code. |
 | crates.io | build time only | Serves the versions in `Cargo.lock`; learns what is downloaded and from which address. |
 
