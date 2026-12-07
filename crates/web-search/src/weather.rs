@@ -16,6 +16,8 @@ const ASIDE: &[&str] = &[
     "today", "tonight", "tomorrow", "current", "currently", "outside", "week", "weekend", "next", "hot", "cold", "like", "right", "s", "azi", "astazi",
     "maine", "diseara", "afara", "saptamana", "zile", "days", "curenta", "actuala", "ora", "hour", "moment",
 ];
+/// With one of these the query is about a thing or a subject, not about a place.
+const SUBJECT: &[&str] = &["station", "statie", "statia", "app", "api", "arduino", "channel", "satellite", "sensor", "senzor", "balloon", "widget", "python", "cpu", "gpu"];
 const NOW: &[&str] = &["now", "today", "tonight", "tomorrow", "current", "currently", "outside", "acum", "azi", "astazi", "maine", "afara"];
 
 /// The place, when a query asks for the weather of one and for nothing else.
@@ -24,20 +26,23 @@ pub fn place(query: &str) -> Option<String> {
     let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
     // "temperature" alone may be about an oven.
     let located = words.iter().any(|w| matches!(w.as_str(), "in" | "at" | "la"));
-    if !(has(WEATHER) || (has(TEMPERATURE) && (located || has(NOW)))) {
+    if has(SUBJECT) || !(has(WEATHER) || (has(TEMPERATURE) && (located || has(NOW)))) {
         return None;
     }
-    let rest: Vec<String> = query
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '?' | '!'))
-        .filter(|w| {
-            let w = fold(w);
-            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
-            let w = w.strip_suffix("'s").unwrap_or(w);
-            !w.is_empty() && ![WEATHER, TEMPERATURE, ASIDE].iter().any(|l| l.contains(&w)) && !is_common(w)
-        })
-        .map(|w| w.trim_end_matches("'s").to_string())
-        .collect();
-    (1..=4).contains(&rest.len()).then(|| rest.join(" "))
+    let mut rest: Vec<(String, bool)> = Vec::new();
+    for word in query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '?' | '!')) {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let word = word.strip_suffix("'s").unwrap_or(word);
+        let plain = fold(word);
+        if !plain.is_empty() && ![WEATHER, TEMPERATURE, ASIDE].iter().any(|l| l.contains(&plain.as_str())) {
+            rest.push((word.to_string(), is_common(&plain)));
+        }
+    }
+    // Small words stay inside a name, as in "Rio de Janeiro".
+    let first = rest.iter().position(|w| !w.1)?;
+    let last = rest.iter().rposition(|w| !w.1)?;
+    let name: Vec<&str> = rest[first..=last].iter().map(|w| w.0.as_str()).collect();
+    (name.len() <= 4).then(|| name.join(" "))
 }
 
 /// The sky, after the WMO code table Open-Meteo documents.
@@ -71,7 +76,7 @@ fn spot(json: &str, asked: &str) -> Option<Spot> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     value.get("results")?.as_array()?.iter().find_map(|r| {
         let name = r["name"].as_str()?;
-        if !fold(name).starts_with(&fold(asked)) || r["population"].as_i64().unwrap_or(0) < 500 {
+        if !plain_words(name).join(" ").starts_with(&plain_words(asked).join(" ")) || r["population"].as_i64().unwrap_or(0) < 500 {
             return None;
         }
         let parts = [Some(name), r["admin1"].as_str().filter(|a| *a != name), r["country"].as_str()];
@@ -177,6 +182,10 @@ mod tests {
             ("oven temperature for pizza", None),
             ("what is the weather", None),
             ("weather station with arduino and a small display", None),
+            ("weather api python", None),
+            ("weather station", None),
+            ("cpu temperature now", None),
+            ("weather Rio de Janeiro", Some("Rio de Janeiro")),
             ("rust tokio", None),
         ] {
             assert_eq!(place(query).as_deref(), expected, "{query}");
@@ -191,6 +200,8 @@ mod tests {
         assert_eq!((found.name.as_str(), found.latitude), ("Londra, Anglia, Regatul Unit", 51.5));
         assert_eq!(spot(places, "paris"), None);
         assert_eq!(spot("{}", "paris"), None);
+        let hyphens = r#"{"results":[{"name":"Stratford-upon-Avon","latitude":52.2,"longitude":-1.7,"population":27000}]}"#;
+        assert!(spot(hyphens, "stratford upon avon").is_some());
         let data = r#"{"current":{"time":"2026-12-07T06:45","temperature_2m":8.1,"apparent_temperature":5.6,"weather_code":3,"wind_speed_10m":14.2},
             "daily":{"time":["2026-12-07","2026-12-08"],"weather_code":[61,0],"temperature_2m_min":[6.1,-2.4],"temperature_2m_max":[9.8,4.0],
             "precipitation_probability_max":[80,null]}}"#;
