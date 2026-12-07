@@ -41,31 +41,48 @@ Added, because the plan has no code for them: `NETWORK_ERROR`, `HTTP_ERROR`,
 - Certificates are verified against Mozilla's roots compiled into the program. There is no switch
   to turn verification off. Revocation (OCSP, CRL) is not checked, and a root added only to the
   operating system's store (for example a company proxy) is not trusted.
-- A CAPTCHA or refusal ends the request. Nothing is retried or worked around.
+- A CAPTCHA or refusal ends the request to that site. It is not retried or worked around.
 - `robots.txt` is not read: each request is one that the caller asked for, not a crawl.
 
 ## User agent
 
-Default: `Mozilla/5.0 (compatible; Gorilla.Web/0.1.0)`. `--user-agent` or
-`GORILLA_WEB_USER_AGENT` sends any other string, a Firefox or Chrome one included. The string
-does not make this program that browser and may not change what a site allows.
+By default every request says it is desktop Firefox on the current operating system (owner's
+decision), for example on Windows:
 
-## Search providers
+```
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+Accept-Language: en-US,en;q=0.5
+Accept-Encoding: zstd, gzip, deflate, br
+```
 
-The program asks only the chosen provider (`--provider` or `GORILLA_WEB_PROVIDER`) and never falls
-back to another by itself. **The provider sees the query, your IP address and the user agent.**
+The string is in one place (`crates/web-net`) and its version is updated by hand with a new build.
+`--user-agent` or `GORILLA_WEB_USER_AGENT` replaces it. The program is not Firefox: it runs no
+JavaScript, and its TLS and HTTP behavior are not Firefox's. It never changes identity after a
+refusal and never uses a crawler's name.
 
-| Name | Interface | Seen on 2026-12-07 | Notes |
-|-|-|-|-|
-| `duckduckgo` (default) | HTML page | real results | Terms for automated use not reviewed. |
-| `stackoverflow` | public Stack Exchange API | real results | Programming only. Narrow matching: long queries often return nothing. |
-| `marginalia` | public API, shared key `public` | `RATE_LIMITED` | Parser tested only on a written sample. Non-commercial license (CC-BY-NC-SA 4.0) on free keys. |
-| `brave` | HTML page | challenge | Parser tested only on a written sample, **not on a real Brave page**. `robots.txt` disallows `/search` for crawlers. |
-| `google` | none | `PROVIDER_AUTH_REQUIRED` | Sends nothing. A place for an authorized interface. |
+## Search
 
-Open question for the owner: the plan asks for proper Google searches and also says automated
-Google queries need permission and that refusals are not bypassed. The provider interface
-(`Provider` in `crates/web-search`) is open for whichever way that is decided.
+Engines are asked directly, with no account, key or service in between. The default `auto` asks
+them in this order and stops at the first with results, naming the ones that failed:
+`duckduckgo`, `brave`, `google`, `marginalia`, `bing`. **Each engine asked sees the query, your IP
+address and the user agent.** `--provider NAME` asks only that one.
+
+A captcha or refusal is not solved or bypassed; that engine is then left alone for 30 minutes.
+Searches to one engine are at least 3 seconds apart, and the same search within 15 minutes is
+answered from the saved copy.
+
+| Engine | Seen on 2026-12-07 from this computer |
+|-|-|
+| `duckduckgo` | real results, then `CAPTCHA_REQUIRED` after several test searches |
+| `brave` | challenge, then `RATE_LIMITED`; its parser has **not** read a real result page |
+| `google` | `JS_REQUIRED`: waits for the JavaScript stage; parser not tried on a real page |
+| `marginalia` | real results, after doing what its wait page asks (wait 1 s, follow its link, once) |
+| `bing` | answers, but with general pages that miss the question |
+| `stackoverflow` (only by name) | public API, real results; long queries often find nothing |
+
+Terms of automated use were not reviewed. Brave's `robots.txt` disallows `/search` for crawlers.
+No third-party parser code was copied; the parsers are written here.
 
 ## Local data
 
@@ -85,6 +102,7 @@ command names, its redirects, and the system DNS resolver.
 | `reqwest`, `hyper`, `h2`, `tokio` | HTTP | Local code. The site contacted learns the request. |
 | `rustls`, `ring`, `webpki-roots` | TLS | Local code. Mozilla's root list decides who is trusted; it changes only with a rebuild. |
 | `scraper`, `html5ever` | HTML parsing | Local code. |
+| search engines | results | Each engine asked learns the query and the address; Bing is Microsoft, Google is Google. |
 | `url`, `encoding_rs`, `serde`, `serde_json`, compression crates | formats | Local code. |
 | crates.io | build time only | Serves the versions in `Cargo.lock`; learns what is downloaded and from which address. |
 

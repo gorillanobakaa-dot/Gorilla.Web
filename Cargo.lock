@@ -1635,7 +1635,9 @@ dependencies = [
 name = "web-cli"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tokio",
+ "web-budget",
  "web-core",
  "web-policy",
 ]
@@ -1647,7 +1649,6 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
- "web-budget",
  "web-extract",
  "web-net",
  "web-policy",

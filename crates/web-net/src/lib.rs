@@ -9,9 +9,24 @@ use reqwest::header;
 use url::Url;
 use web_policy::{Failure, Policy, Status, BLOCKED};
 
-/// Honest by default. A caller may pass any other literal string.
-pub const DEFAULT_USER_AGENT: &str =
-    concat!("Mozilla/5.0 (compatible; Gorilla.Web/", env!("CARGO_PKG_VERSION"), ")");
+/// The browser identifies itself as desktop Firefox on this operating system (owner's
+/// decision). This is the one place that holds the string; `--user-agent` overrides it.
+macro_rules! firefox {
+    ($platform:literal) => {
+        concat!("Mozilla/5.0 (", $platform, "; rv:161.0) Gecko/20100101 Firefox/161.0")
+    };
+}
+#[cfg(windows)]
+pub const DEFAULT_USER_AGENT: &str = firefox!("Windows NT 10.0; Win64; x64");
+#[cfg(target_os = "macos")]
+pub const DEFAULT_USER_AGENT: &str = firefox!("Macintosh; Intel Mac OS X 10.15");
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const DEFAULT_USER_AGENT: &str = firefox!("X11; Linux x86_64");
+
+/// Sent with every request. `Accept-Encoding` is added by the HTTP library and lists
+/// exactly what it can decode.
+const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.5";
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -96,13 +111,7 @@ impl Client {
     }
 
     pub async fn get(&self, url: &Url) -> Result<Page, Failure> {
-        self.get_with(url, &[]).await
-    }
-
-    /// `headers` are sent only to the origin of the first URL, never across a redirect
-    /// to another origin.
-    pub async fn get_with(&self, url: &Url, headers: &[(&str, &str)]) -> Result<Page, Failure> {
-        tokio::time::timeout(self.limits.deadline, self.follow(url, headers))
+        tokio::time::timeout(self.limits.deadline, self.follow(url))
             .await
             .unwrap_or_else(|_| {
                 Err(Failure::new(
@@ -112,20 +121,15 @@ impl Client {
             })
     }
 
-    async fn follow(&self, first: &Url, headers: &[(&str, &str)]) -> Result<Page, Failure> {
+    async fn follow(&self, first: &Url) -> Result<Page, Failure> {
         let mut url = first.clone();
         for hop in 0..=self.limits.max_redirects {
             self.policy.check_url(&url)?;
-            let mut request = self
+            let request = self
                 .http
                 .get(url.clone())
-                .header(header::ACCEPT, "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5")
-                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.8");
-            if url.origin() == first.origin() {
-                for (name, value) in headers {
-                    request = request.header(*name, *value);
-                }
-            }
+                .header(header::ACCEPT, ACCEPT)
+                .header(header::ACCEPT_LANGUAGE, ACCEPT_LANGUAGE);
             let mut response = request.send().await.map_err(describe)?;
             let status = response.status().as_u16();
 

@@ -1,5 +1,5 @@
-//! Search providers. Each one is a separate implementation of `Provider`; the program
-//! asks exactly the one that was chosen and never falls back to another on its own.
+//! Search engines, asked directly: ordinary requests to their public pages, no account, key or
+//! service in between. Each is a separate implementation of `Provider`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -32,8 +32,10 @@ pub trait Provider: Send + Sync {
     fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a>;
 }
 
-pub const DEFAULT_PROVIDER: &str = "duckduckgo";
-pub const PROVIDERS: &[&str] = &["duckduckgo", "brave", "marginalia", "stackoverflow", "google"];
+pub const DEFAULT_PROVIDER: &str = "auto";
+/// The order `auto` asks in. Bing is last: its results were weak when tried.
+pub const ENGINES: &[&str] = &["duckduckgo", "brave", "google", "marginalia", "bing"];
+pub const PROVIDERS: &[&str] = &["auto", "duckduckgo", "brave", "google", "marginalia", "bing", "stackoverflow"];
 
 pub fn provider(id: &str) -> Option<Box<dyn Provider>> {
     Some(match id {
@@ -42,6 +44,7 @@ pub fn provider(id: &str) -> Option<Box<dyn Provider>> {
         "marginalia" => Box::new(Marginalia),
         "stackoverflow" => Box::new(StackOverflow),
         "google" => Box::new(Google),
+        "bing" => Box::new(Bing),
         _ => return None,
     })
 }
@@ -52,38 +55,46 @@ fn with_query(base: &str, pairs: &[(&str, &str)]) -> Url {
     url
 }
 
-/// A refusal or a challenge ends the search. Nothing is retried or worked around.
+/// Markers of a captcha or challenge page. Specific on purpose: the bare word "captcha" also
+/// sits in the scripts of good result pages.
+const CHALLENGE: &[&str] = &[
+    "schedule a captcha for you",
+    "anomaly-modal",
+    "id=\"challenge-form\"",
+    "cf-challenge",
+    "cf_chl_",
+    "verify you are human",
+    "our systems have detected unusual traffic",
+];
+
+/// Looked at before any result is read: a challenge page has links of its own and may arrive
+/// with HTTP 200. A refusal or a challenge is never retried or worked around.
 fn check(page: &Page) -> Result<(), Failure> {
-    let lower = || page.body.to_ascii_lowercase();
-    let failure = match page.status {
-        429 => Failure { retry_after: page.retry_after, ..Failure::new(Status::RateLimited, "the provider is rate limiting") },
-        401 | 403 => Failure::new(Status::AccessDenied, format!("the provider answered HTTP {}", page.status)),
-        // DuckDuckGo serves its challenge with HTTP 202.
-        202 if lower().contains("anomaly") || lower().contains("challenge") => {
-            Failure::new(Status::CaptchaRequired, "the provider served a challenge page")
-        }
+    let body = page.body.to_ascii_lowercase();
+    if CHALLENGE.iter().any(|m| body.contains(m)) || page.final_url.path().starts_with("/sorry/") {
+        return Err(Failure::new(Status::CaptchaRequired, "the engine served a challenge page"));
+    }
+    Err(match page.status {
         200 => return Ok(()),
-        other => Failure::new(Status::HttpError, format!("the provider answered HTTP {other}")),
-    };
-    Err(failure)
+        429 => Failure { retry_after: page.retry_after, ..Failure::new(Status::RateLimited, "the engine is rate limiting") },
+        202 => Failure::new(Status::CaptchaRequired, "the engine answered HTTP 202 instead of results"),
+        401 | 403 => Failure::new(Status::AccessDenied, format!("the engine answered HTTP {}", page.status)),
+        other => Failure::new(Status::HttpError, format!("the engine answered HTTP {other}")),
+    })
 }
 
 /// Used when a page parses to nothing, to say why when the page itself shows it.
 fn empty(page: &Page) -> Result<Vec<Hit>, Failure> {
     let body = page.body.to_ascii_lowercase();
-    // Specific phrases only: the bare word "captcha" also sits in the scripts of good pages.
-    if ["schedule a captcha for you", "anomaly-modal", "challenge-form", "cf-challenge", "verify you are human"]
-        .iter()
-        .any(|m| body.contains(m))
-    {
-        return Err(Failure::new(Status::CaptchaRequired, "the provider served a challenge page"));
+    if body.contains("/httpservice/retry/enablejs") || body.contains("enable javascript") {
+        return Err(Failure::new(Status::JsRequired, "the engine's page needs JavaScript"));
     }
     if body.contains("no results") || body.contains("no-results") {
         return Ok(Vec::new());
     }
     Err(Failure::new(
         Status::UnsupportedContent,
-        format!("the provider answered {} bytes but no result was recognized in them; this is not proof that none exist", page.body.len()),
+        format!("the engine answered {} bytes but no result was recognized in them; this is not proof that none exist", page.body.len()),
     ))
 }
 
@@ -198,17 +209,28 @@ impl Provider for Brave {
 
 pub struct Marginalia;
 
-pub fn parse_marginalia(json: &str, limit: usize) -> Option<Vec<Hit>> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let results = value.get("results")?.as_array()?;
-    Some(dedup(
-        results.iter().filter_map(|r| {
-            let url = Url::parse(r["url"].as_str()?).ok()?;
-            let text = |k: &str| squeeze(r[k].as_str().unwrap_or(""));
-            hit(text("title"), &url, text("description"))
+pub fn parse_marginalia(html: &str, limit: usize) -> Vec<Hit> {
+    let document = Html::parse_document(html);
+    let titles = Selector::parse("h2 > a.title").expect("static selector");
+    dedup(
+        document.select(&titles).filter_map(|link| {
+            let url = Url::parse(link.value().attr("href")?).ok()?;
+            // The description sits in the same card as the heading.
+            let mut around = link.ancestors().filter_map(ElementRef::wrap).take(3);
+            let snippet = text_of(around.find_map(|c| select(c, "p.description, p")));
+            hit(text_of(Some(link)), &url, snippet)
         }),
         limit,
-    ))
+    )
+}
+
+/// Seconds to wait (at most 5) and the link of an "are you in a hurry" page.
+pub fn wait_page(html: &str) -> Option<(u64, String)> {
+    let document = Html::parse_document(html);
+    let root = document.root_element();
+    let seconds: u64 = select(root, "#countdown[data-tr]")?.value().attr("data-tr")?.parse().ok()?;
+    let link = select(root, ".infobox a[href]")?.value().attr("href")?.to_string();
+    (seconds <= 5).then_some((seconds, link))
 }
 
 impl Provider for Marginalia {
@@ -216,18 +238,29 @@ impl Provider for Marginalia {
         "marginalia"
     }
     fn operator(&self) -> &'static str {
-        "Marginalia Search (api2.marginalia-search.com)"
+        "Marginalia Search (old-search.marginalia.nu)"
     }
     fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
         Box::pin(async move {
-            let count = query.limit.to_string();
-            let url = with_query("https://api2.marginalia-search.com/search", &[("query", &query.words), ("count", &count)]);
-            // The documented shared key. A personal key may be set in the environment.
-            let key = std::env::var("GORILLA_WEB_MARGINALIA_KEY").unwrap_or_else(|_| "public".into());
-            let page = client.get_with(&url, &[("API-Key", &key)]).await?;
+            let url = with_query("https://old-search.marginalia.nu/search", &[("query", &query.words)]);
+            let mut page = client.get(&url).await?;
             check(&page)?;
-            parse_marginalia(&page.body, query.limit)
-                .ok_or_else(|| Failure::new(Status::UnsupportedContent, "the provider's JSON has an unexpected shape"))
+            // "Wait a moment" page: do what it asks, once. Wait, then follow its own link.
+            if let Some((seconds, next)) = wait_page(&page.body) {
+                let next = page.final_url.join(&next).ok().filter(|n| n.origin() == url.origin());
+                let Some(next) = next else {
+                    return Err(Failure::new(Status::UnsupportedContent, "the engine's wait page has no usable link"));
+                };
+                // The pause runs on a plain thread: the program does nothing else meanwhile.
+                std::thread::sleep(std::time::Duration::from_secs(seconds));
+                page = client.get(&next).await?;
+                check(&page)?;
+                if wait_page(&page.body).is_some() {
+                    return Err(Failure::new(Status::RateLimited, "the engine asked to wait again"));
+                }
+            }
+            let hits = parse_marginalia(&page.body, query.limit);
+            if hits.is_empty() { empty(&page) } else { Ok(hits) }
         })
     }
 }
@@ -279,23 +312,102 @@ impl Provider for StackOverflow {
     }
 }
 
-/// A placeholder that keeps the interface open: no permitted automated Google interface
-/// is configured, so nothing is sent.
 pub struct Google;
+
+pub fn parse_google(html: &str, limit: usize) -> Vec<Hit> {
+    let document = Html::parse_document(html);
+    let links = Selector::parse("a[href]").expect("static selector");
+    let base = Url::parse("https://www.google.com/").expect("static URL");
+    dedup(
+        document.select(&links).filter_map(|link| {
+            let title = text_of(Some(select(link, "h3")?));
+            let mut url = base.join(link.value().attr("href")?).ok()?;
+            if url.host_str() == Some("www.google.com") {
+                let real = url.query_pairs().find(|(k, _)| k == "q" || k == "url")?.1.into_owned();
+                if url.path() != "/url" {
+                    return None;
+                }
+                url = Url::parse(&real).ok()?;
+            }
+            hit(title, &url, String::new())
+        }),
+        limit,
+    )
+}
 
 impl Provider for Google {
     fn id(&self) -> &'static str {
         "google"
     }
     fn operator(&self) -> &'static str {
-        "Google"
+        "Google (www.google.com)"
     }
-    fn search<'a>(&'a self, _client: &'a Client, _query: &'a Query) -> SearchFuture<'a> {
-        Box::pin(async {
-            Err(Failure::new(
-                Status::ProviderAuthRequired,
-                "automated Google search needs an authorized interface or permission; none is configured, so no query was sent",
-            ))
+    fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let page = client.get(&with_query("https://www.google.com/search", &[("q", &query.words), ("hl", "en")])).await?;
+            check(&page)?;
+            let hits = parse_google(&page.body, query.limit);
+            if hits.is_empty() { empty(&page) } else { Ok(hits) }
+        })
+    }
+}
+
+pub struct Bing;
+
+/// URL-safe base64 without padding.
+fn base64url(text: &str) -> Option<Vec<u8>> {
+    let (mut out, mut bits, mut count) = (Vec::new(), 0u32, 0u32);
+    for byte in text.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6 | u32::from(value)) & 0xff_ffff;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Bing's `/ck/a` links carry the real address as `u=a1<base64url>`.
+pub fn parse_bing(html: &str, limit: usize) -> Vec<Hit> {
+    let document = Html::parse_document(html);
+    let results = Selector::parse("li.b_algo").expect("static selector");
+    dedup(
+        document.select(&results).filter_map(|result| {
+            let link = select(result, "h2 a[href]")?;
+            let mut url = Url::parse(link.value().attr("href")?).ok()?;
+            if url.path() == "/ck/a" {
+                let packed = url.query_pairs().find(|(k, _)| k == "u")?.1.into_owned();
+                let real = String::from_utf8(base64url(packed.strip_prefix("a1")?)?).ok()?;
+                url = Url::parse(&real).ok()?;
+            }
+            hit(text_of(Some(link)), &url, text_of(select(result, ".b_caption p, p")))
+        }),
+        limit,
+    )
+}
+
+impl Provider for Bing {
+    fn id(&self) -> &'static str {
+        "bing"
+    }
+    fn operator(&self) -> &'static str {
+        "Microsoft Bing (www.bing.com)"
+    }
+    fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let page = client.get(&with_query("https://www.bing.com/search", &[("q", &query.words)])).await?;
+            check(&page)?;
+            let hits = parse_bing(&page.body, query.limit);
+            if hits.is_empty() { empty(&page) } else { Ok(hits) }
         })
     }
 }
@@ -326,9 +438,15 @@ mod tests {
     }
 
     #[test]
-    fn json_providers() {
-        let hits = parse_marginalia(r#"{"results":[{"url":"https://a.example/x","title":"A","description":"d"}]}"#, 5).unwrap();
-        assert_eq!(hits[0].site, "a.example");
+    fn other_engines() {
+        let wait = r#"<div class="infobox"><b id="countdown" data-tr="1">1</b><a href="/search?query=q&sst=S-1">this</a></div>"#;
+        assert_eq!(wait_page(wait), Some((1, "/search?query=q&sst=S-1".to_string())));
+        let hits = parse_marginalia(r#"<div><div><h2><a class="title" href="https://a.example/x">A</a></h2></div><p class="description">d</p></div>"#, 5);
+        assert_eq!((hits[0].site.as_str(), hits[0].snippet.as_str()), ("a.example", "d"));
+        let hits = parse_google(r#"<a href="/url?q=https://b.example/y&sa=U"><h3>B</h3></a><a href="/preferences"><h3>no</h3></a>"#, 5);
+        assert_eq!((hits.len(), hits[0].url.as_str()), (1, "https://b.example/y"));
+        let hits = parse_bing(r#"<ol><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1aHR0cHM6Ly9jLmV4YW1wbGUveg">C</a></h2></li></ol>"#, 5);
+        assert_eq!(hits[0].url, "https://c.example/z");
         let hits = parse_stackoverflow(
             r#"{"items":[{"link":"https://stackoverflow.com/q/1","title":"Why &quot;select&quot;?","score":3,"answer_count":1,"accepted_answer_id":2,"tags":["rust"]}]}"#,
             5,

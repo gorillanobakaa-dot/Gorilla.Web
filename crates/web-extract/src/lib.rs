@@ -37,7 +37,9 @@ pub struct Extracted {
     pub main_only: bool,
 }
 
-pub fn extract(html: &str, base: &Url) -> Extracted {
+/// With `number_links`, each link is followed by `[n]` in the text and `links` holds the
+/// address of each number, as lynx does.
+pub fn extract(html: &str, base: &Url, number_links: bool) -> Extracted {
     let document = Html::parse_document(html);
     let select = |css: &str| {
         let selector = Selector::parse(css).expect("static selector");
@@ -60,7 +62,7 @@ pub fn extract(html: &str, base: &Url) -> Extracted {
     });
     let root = main.or_else(|| select("body").first().copied()).unwrap_or_else(|| document.root_element());
 
-    let mut walker = Walker { base, out: Extracted { title, main_only: main.is_some(), ..Default::default() }, inline: String::new() };
+    let mut walker = Walker { base, number_links, out: Extracted { title, main_only: main.is_some(), ..Default::default() }, inline: String::new() };
     walker.children(root);
     walker.flush();
     walker.out
@@ -122,6 +124,7 @@ fn is_furniture(element: ElementRef) -> bool {
 
 struct Walker {
     base: Url,
+    number_links: bool,
     out: Extracted,
     inline: String,
 }
@@ -249,8 +252,12 @@ impl Walker {
             "a" => {
                 let start = out.len();
                 self.inline_children(element, out);
-                let label = squeeze(&out[start..]);
-                self.link(&label, value.attr("href"));
+                let labeled = !out[start..].trim().is_empty();
+                let number = if labeled { self.link(value.attr("href")) } else { None };
+                if let (true, Some(number)) = (self.number_links, number) {
+                    let end = out.trim_end().len();
+                    out.insert_str(end, &format!("[{number}]"));
+                }
             }
             "p" | "div" | "li" | "dt" | "dd" => {
                 out.push(' ');
@@ -261,18 +268,19 @@ impl Walker {
         }
     }
 
-    fn link(&mut self, label: &str, href: Option<&str>) {
-        let Some(target) = href.filter(|h| !h.starts_with('#')).and_then(|h| self.base.join(h).ok()) else { return };
-        if !matches!(target.scheme(), "http" | "https") || label.is_empty() {
-            return;
+    /// The link's number, counted from 1; one number per address.
+    fn link(&mut self, href: Option<&str>) -> Option<usize> {
+        let target = href.filter(|h| !h.starts_with('#')).and_then(|h| self.base.join(h).ok())?;
+        if !matches!(target.scheme(), "http" | "https") {
+            return None;
         }
-        // A link around a whole card has a very long label; the target still matters.
-        let label: String = label.chars().take(120).collect();
-        let suffix = format!("<{target}>");
-        if !self.out.links.iter().any(|l| l.text.ends_with(&suffix)) {
-            let text = format!("- {label} {suffix}");
-            self.out.links.push(Block { kind: Kind::Link, text, lang: String::new() });
+        let suffix = format!("] {target}");
+        if let Some(at) = self.out.links.iter().position(|l| l.text.ends_with(&suffix)) {
+            return Some(at + 1);
         }
+        let number = self.out.links.len() + 1;
+        self.out.links.push(Block { kind: Kind::Link, text: format!("[{number}{suffix}"), lang: String::new() });
+        Some(number)
     }
 
     fn list(&mut self, list: ElementRef, depth: usize, lines: &mut Vec<String>) {
@@ -436,7 +444,7 @@ mod tests {
     use super::*;
 
     fn run(html: &str) -> Extracted {
-        extract(html, &Url::parse("https://example.com/docs/page").unwrap())
+        extract(html, &Url::parse("https://example.com/docs/page").unwrap(), false)
     }
 
     #[test]
@@ -456,7 +464,10 @@ mod tests {
         for gone in ["tracker", "color: red", "Home", "Products", "Hidden text"] {
             assert!(!all.contains(gone), "{gone}");
         }
-        assert_eq!(page.links[0].text, "- the guide <https://example.com/docs/guide>");
+        assert_eq!(page.links[0].text, "[1] https://example.com/docs/guide");
+        let base = Url::parse("https://example.com/").unwrap();
+        let numbered = extract("<p><a href=/a>one</a>, <a href=/b>two</a>, <a href=/a>one</a></p>", &base, true);
+        assert_eq!(numbered.blocks[0].text, "one[1], two[2], one[1]");
     }
 
     #[test]

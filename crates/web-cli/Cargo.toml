@@ -5,7 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_json = "1.0.156"
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+web-budget = { version = "0.1.0", path = "../web-budget" }
 web-core = { version = "0.1.0", path = "../web-core" }
 web-policy = { version = "0.1.0", path = "../web-policy" }
 

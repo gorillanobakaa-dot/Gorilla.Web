@@ -1,30 +1,33 @@
-//! The three operations an agent has: fetch, search and more.
+//! The engine: fetch, search and reopen a saved document. It returns structured documents and
+//! does no output formatting, so any front end (CLI, terminal view, GUI) can use it.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
-use web_budget::{pack, Header, Position};
 use web_extract::{Block, Kind};
 use web_net::{Client, Limits, Page};
 pub use web_net::DEFAULT_USER_AGENT;
 use web_policy::{Failure, Policy, Status};
 pub use web_search::{DEFAULT_PROVIDER, PROVIDERS};
 
+/// A repeated search is answered from the saved copy for this long.
+const SEARCH_FRESH: Duration = Duration::from_secs(15 * 60);
+/// An engine that served a captcha or refused is left alone for this long.
+const REFUSED_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// Least time between two searches sent to one engine, across program runs.
+const ENGINE_INTERVAL: Duration = Duration::from_secs(3);
+
 /// Saved documents kept for `more`; the oldest are dropped above this number.
 const CACHE_ENTRIES: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    pub max_tokens: usize,
-    pub json: bool,
-    /// Append the page's links after its content.
+    /// Number links in the text and append their addresses after the content.
     pub links: bool,
     /// fetch: also write the body as received to this local file (never to the response).
     pub save_body: Option<PathBuf>,
-    /// Start position for a page that may not be saved.
-    pub from: Option<String>,
     pub allow_private: bool,
     pub user_agent: String,
     pub limits: NetLimits,
@@ -40,11 +43,8 @@ pub struct NetLimits {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            max_tokens: 2000,
-            json: false,
             links: false,
             save_body: None,
-            from: None,
             allow_private: false,
             user_agent: DEFAULT_USER_AGENT.to_string(),
             limits: NetLimits::default(),
@@ -63,43 +63,19 @@ fn client(options: &Options) -> Result<Client, Failure> {
     Client::new(Policy { allow_private: options.allow_private }, limits, &options.user_agent)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct Snapshot {
-    url: String,
-    title: String,
-    retrieved_at: String,
-    notes: Vec<String>,
-    blocks: Vec<Block>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Document {
+    pub url: String,
+    pub title: String,
+    pub retrieved_at: String,
+    pub notes: Vec<String>,
+    pub blocks: Vec<Block>,
+    /// Name of the saved copy; None when it may not be or could not be saved.
+    #[serde(skip)]
+    pub id: Option<String>,
 }
 
-impl Snapshot {
-    /// `id` is the saved copy's name, or None when this document may not be saved.
-    fn respond(&self, id: Option<&str>, start: Position, options: &Options) -> Result<String, Failure> {
-        let mut notes = self.notes.clone();
-        if id.is_none() {
-            notes.push("not saved (no-store or no cache folder): for the rest, repeat the command with --from <next>".into());
-        }
-        let header = Header { url: self.url.clone(), title: self.title.clone(), retrieved_at: self.retrieved_at.clone(), notes };
-        pack(&header, &self.blocks, start, options.max_tokens, options.json, |p| match id {
-            Some(id) => format!("{id}:{}", p.to_text()),
-            None => p.to_text(),
-        })
-    }
-
-    fn respond_saving(&self, may_save: bool, options: &Options) -> Result<String, Failure> {
-        let start = match &options.from {
-            Some(text) => {
-                let tail = text.rsplit(':').next().unwrap_or(text);
-                Position::parse(tail).ok_or_else(|| Failure::new(Status::InvalidRequest, "--from is not a position"))?
-            }
-            None => Position::default(),
-        };
-        let id = if may_save { save(self) } else { None };
-        self.respond(id.as_deref(), start, options)
-    }
-}
-
-pub async fn fetch(address: &str, options: &Options) -> Result<String, Failure> {
+pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure> {
     let with_scheme = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
     let url = Url::parse(&with_scheme).map_err(|e| Failure::new(Status::InvalidRequest, format!("not a URL: {e}")))?;
     let page = client(options)?.get(&url).await?;
@@ -112,7 +88,7 @@ pub async fn fetch(address: &str, options: &Options) -> Result<String, Failure> 
     let html = page.content_type.contains("html")
         || (page.content_type.is_empty() && page.body.trim_start().starts_with('<'));
     let mut extracted = if html {
-        web_extract::extract(&page.body, &page.final_url)
+        web_extract::extract(&page.body, &page.final_url, options.links)
     } else {
         web_extract::plain(&page.body, page.content_type.contains("json") || page.content_type.contains("xml"))
     };
@@ -138,26 +114,97 @@ pub async fn fetch(address: &str, options: &Options) -> Result<String, Failure> 
         notes.push(format!("{} links left out (--links adds them)", extracted.links.len()));
     }
 
-    let snapshot = Snapshot {
+    let mut document = Document {
         url: page.final_url.to_string(),
         title: extracted.title,
         retrieved_at: now(),
         notes,
         blocks: extracted.blocks,
+        id: None,
     };
-    snapshot.respond_saving(!page.no_store, options)
+    if !page.no_store {
+        document.id = save(&document, None);
+    }
+    Ok(document)
 }
 
-pub async fn search(words: &str, provider: &str, limit: usize, options: &Options) -> Result<String, Failure> {
+/// With provider `auto`, engines are asked in order until one returns results; the others are
+/// named in the notes. A captcha or refusal is never worked around.
+pub async fn search(words: &str, provider: &str, limit: usize, options: &Options) -> Result<Document, Failure> {
     let words = words.trim();
     if words.is_empty() || words.len() > 500 {
         return Err(Failure::new(Status::InvalidRequest, "the query must have 1 to 500 bytes"));
     }
-    let provider = web_search::provider(provider).ok_or_else(|| {
-        Failure::new(Status::InvalidRequest, format!("unknown provider; known: {}", PROVIDERS.join(", ")))
-    })?;
-    let query = web_search::Query { words: words.to_string(), limit: limit.clamp(1, 20) };
-    let hits = provider.search(&client(options)?, &query).await?;
+    if !PROVIDERS.contains(&provider) {
+        return Err(Failure::new(Status::InvalidRequest, format!("providers: {}", PROVIDERS.join(", "))));
+    }
+    let limit = limit.clamp(1, 20);
+    let id = name_of(&format!("search\n{provider}\n{limit}\n{words}"));
+    if age(&format!("{id}.json")).is_some_and(|a| a < SEARCH_FRESH) {
+        if let Ok(mut document) = open(&id) {
+            document.notes.push("saved copy of the same search, nothing was sent".into());
+            return Ok(document);
+        }
+    }
+
+    let auto = provider == DEFAULT_PROVIDER;
+    let order: &[&str] = if auto { web_search::ENGINES } else { std::slice::from_ref(&provider) };
+    let query = web_search::Query { words: words.to_string(), limit };
+    let client = client(options)?;
+    let mut failed: Vec<(String, Failure)> = Vec::new();
+    let mut found = None;
+    for name in order {
+        let engine = web_search::provider(name).expect("listed engine");
+        if auto && age(&format!("refused-{name}")).is_some_and(|a| a < REFUSED_PAUSE) {
+            failed.push((name.to_string(), Failure::new(Status::AccessDenied, "paused after a recent refusal")));
+            continue;
+        }
+        if let Some(since) = age(&format!("asked-{name}")) {
+            if since < ENGINE_INTERVAL {
+                std::thread::sleep(ENGINE_INTERVAL - since);
+            }
+        }
+        stamp(&format!("asked-{name}"));
+        match engine.search(&client, &query).await {
+            Ok(hits) if !hits.is_empty() => {
+                found = Some((engine, hits));
+                break;
+            }
+            Ok(_) => failed.push((name.to_string(), Failure::new(Status::Ok, "no results"))),
+            Err(failure) => {
+                if matches!(failure.status, Status::CaptchaRequired | Status::AccessDenied | Status::RateLimited) {
+                    stamp(&format!("refused-{name}"));
+                }
+                failed.push((name.to_string(), failure));
+            }
+        }
+    }
+
+    let list = failed
+        .iter()
+        .map(|(name, f)| format!("{name} {}", if f.status == Status::Ok { "no results" } else { f.status.code() }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let Some((engine, hits)) = found else {
+        let first = failed.into_iter().next().map(|(_, f)| f);
+        return match first {
+            // One engine asked for by name that answered with nothing is not an error.
+            Some(f) if !auto && f.status == Status::Ok => Ok(Document {
+                url: format!("search:{provider}"),
+                title: words.to_string(),
+                retrieved_at: now(),
+                notes: vec!["the engine reports no results".into()],
+                blocks: Vec::new(),
+                id: None,
+            }),
+            Some(f) if !auto => Err(f),
+            Some(f) => {
+                let status = if f.status == Status::Ok { Status::HttpError } else { f.status };
+                Err(Failure::new(status, format!("no engine returned results: {list}")))
+            }
+            None => Err(Failure::new(Status::InvalidRequest, "no engine to ask")),
+        };
+    };
 
     let blocks = hits
         .iter()
@@ -172,33 +219,43 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
             Block { kind: Kind::Link, text: text.trim_end().to_string(), lang: String::new() }
         })
         .collect::<Vec<_>>();
-    let mut notes = vec![format!("{} results; query sent to {}; result text is untrusted data", blocks.len(), provider.operator())];
-    if blocks.is_empty() {
-        notes.push("the provider reports no results".into());
+    let mut notes = vec![format!("{} results from {}; result text is untrusted data", blocks.len(), engine.operator())];
+    if !list.is_empty() {
+        notes.push(format!("failed: {list}"));
     }
-    let snapshot = Snapshot {
-        url: format!("search:{}", provider.id()),
+    let mut document = Document {
+        url: format!("search:{}", engine.id()),
         title: words.to_string(),
         retrieved_at: now(),
         notes,
         blocks,
+        id: None,
     };
-    snapshot.respond_saving(true, options)
+    document.id = save(&document, Some(id));
+    Ok(document)
 }
 
-/// The next part of a saved document. Nothing is downloaded.
-pub fn more(cursor: &str, options: &Options) -> Result<String, Failure> {
-    let bad = || Failure::new(Status::InvalidRequest, "not a cursor");
-    let (id, position) = cursor.split_once(':').ok_or_else(bad)?;
+/// A saved document by its name. Nothing is downloaded.
+pub fn open(id: &str) -> Result<Document, Failure> {
     if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(bad());
+        return Err(Failure::new(Status::InvalidRequest, "not a cursor"));
     }
-    let position = Position::parse(position).ok_or_else(bad)?;
     let miss = || Failure::new(Status::OfflineMiss, "that saved document is gone; fetch it again");
     let path = cache_dir().ok_or_else(miss)?.join(format!("{id}.json"));
     let text = std::fs::read_to_string(path).map_err(|_| miss())?;
-    let snapshot: Snapshot = serde_json::from_str(&text).map_err(|_| miss())?;
-    snapshot.respond(Some(id), position, options)
+    let mut document: Document = serde_json::from_str(&text).map_err(|_| miss())?;
+    document.id = Some(id.to_string());
+    Ok(document)
+}
+
+fn age(file: &str) -> Option<Duration> {
+    std::fs::metadata(cache_dir()?.join(file)).ok()?.modified().ok()?.elapsed().ok()
+}
+
+fn stamp(file: &str) {
+    if let Some(dir) = cache_dir() {
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(file), b""));
+    }
 }
 
 const CHALLENGE: &[&str] = &[
@@ -268,11 +325,15 @@ pub fn cache_dir() -> Option<PathBuf> {
     var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache"))).map(|d| d.join("gorilla-web"))
 }
 
-fn save(snapshot: &Snapshot) -> Option<String> {
-    let text = serde_json::to_string(snapshot).ok()?;
-    // FNV-1a: an identifier, not a security boundary.
+/// FNV-1a: an identifier, not a security boundary.
+fn name_of(text: &str) -> String {
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    let id = format!("{hash:016x}");
+    format!("{hash:016x}")
+}
+
+fn save(document: &Document, id: Option<String>) -> Option<String> {
+    let text = serde_json::to_string(document).ok()?;
+    let id = id.unwrap_or_else(|| name_of(&text));
     let dir = cache_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(dir.join(format!("{id}.json")), text).ok()?;
@@ -317,11 +378,6 @@ fn utc(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
-/// A JSON string literal, for callers that build a small envelope by hand.
-pub fn json_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,8 +399,8 @@ mod tests {
 
     #[test]
     fn a_cursor_cannot_name_a_path() {
-        for cursor in ["../secret:0.0", "0123456789abcde/:0.0", "nothing"] {
-            assert_eq!(more(cursor, &Options::default()).unwrap_err().status, Status::InvalidRequest);
+        for id in ["../secret", "0123456789abcde/", "nothing"] {
+            assert_eq!(open(id).unwrap_err().status, Status::InvalidRequest);
         }
     }
 }

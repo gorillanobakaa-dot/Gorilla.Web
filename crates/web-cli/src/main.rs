@@ -3,7 +3,8 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use web_core::{NetLimits, Options, DEFAULT_PROVIDER, DEFAULT_USER_AGENT, PROVIDERS};
+use web_budget::{pack, Header, Position};
+use web_core::{Document, NetLimits, Options, DEFAULT_PROVIDER, DEFAULT_USER_AGENT, PROVIDERS};
 use web_policy::{Failure, Status};
 
 const HELP: &str = "gorilla-web: fetch and search for coding agents
@@ -16,19 +17,19 @@ const HELP: &str = "gorilla-web: fetch and search for coding agents
 Options:
   --max-tokens N     limit for the whole response, estimated (default 2000)
   --json             one line of JSON instead of text
-  --links            fetch: add the page's links after the content
+  --links            fetch: number links [n] in the text, addresses after it
   --from POSITION    fetch: start there (when a page could not be saved)
   --save-body FILE   fetch: also write the body as received to a local file
-  --provider NAME    search: duckduckgo (default), brave, marginalia, stackoverflow, google
+  --provider NAME    search: auto (default, tries engines in turn), duckduckgo, brave,
+                     google, marginalia, bing, stackoverflow
   --limit N          search: number of results, 1 to 20 (default 8)
   --timeout SECONDS  deadline including redirects (default 30)
   --max-bytes N      largest decoded body (default 4194304)
-  --user-agent S     default: Mozilla/5.0 (compatible; Gorilla.Web/VERSION)
+  --user-agent S     default: a desktop Firefox string for this operating system
   --tokenizer ID     only 'estimate-v1' exists in this version
   --allow-private    permit loopback and private network addresses
 
-Environment: GORILLA_WEB_USER_AGENT, GORILLA_WEB_PROVIDER, GORILLA_WEB_CACHE,
-GORILLA_WEB_MARGINALIA_KEY
+Environment: GORILLA_WEB_USER_AGENT, GORILLA_WEB_PROVIDER, GORILLA_WEB_CACHE
 ";
 
 struct Command {
@@ -36,6 +37,10 @@ struct Command {
     words: Vec<String>,
     provider: String,
     limit: usize,
+    max_tokens: usize,
+    json: bool,
+    /// Where to start in a page that could not be saved.
+    from: Option<String>,
     options: Options,
 }
 
@@ -47,6 +52,9 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
         words: Vec::new(),
         provider: env("GORILLA_WEB_PROVIDER").unwrap_or_else(|| DEFAULT_PROVIDER.into()),
         limit: 8,
+        max_tokens: 2000,
+        json: false,
+        from: None,
         options: Options {
             user_agent: env("GORILLA_WEB_USER_AGENT").unwrap_or_else(|| DEFAULT_USER_AGENT.into()),
             limits: NetLimits::default(),
@@ -70,7 +78,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
         }
         let options = &mut command.options;
         match arg.as_str() {
-            "--json" => options.json = true,
+            "--json" => command.json = true,
             "--links" => options.links = true,
             "--allow-private" => options.allow_private = true,
             "--help" | "--version" => command.verb = arg,
@@ -78,8 +86,8 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
                 let value = args.next().ok_or_else(|| bad(format!("{arg} needs a value")))?;
                 let number = || value.parse::<usize>().map_err(|_| bad(format!("{arg} needs a number")));
                 match arg.as_str() {
-                    "--max-tokens" => options.max_tokens = number()?,
-                    "--from" => options.from = Some(value),
+                    "--max-tokens" => command.max_tokens = number()?,
+                    "--from" => command.from = Some(value),
                     "--save-body" => options.save_body = Some(value.into()),
                     "--provider" => command.provider = value,
                     "--limit" => command.limit = number()?,
@@ -95,13 +103,44 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
             }
         }
     }
-    if command.options.max_tokens == 0 || command.options.max_tokens > 100_000 {
+    if command.max_tokens == 0 || command.max_tokens > 100_000 {
         return Err(bad("--max-tokens must be 1 to 100000".into()));
     }
     if !PROVIDERS.contains(&command.provider.as_str()) {
         return Err(bad(format!("providers: {}", PROVIDERS.join(", "))));
     }
     Ok(command)
+}
+
+fn position(text: &str) -> Result<Position, Failure> {
+    Position::parse(text).ok_or_else(|| Failure::new(Status::InvalidRequest, "not a position"))
+}
+
+/// The part of a document that fits the token limit, as text or JSON.
+fn respond(command: &Command, document: &Document, start: Position) -> Result<String, Failure> {
+    let mut notes = document.notes.clone();
+    if document.id.is_none() && !document.blocks.is_empty() {
+        notes.push("not saved: for the rest, repeat the command with --from <next>".into());
+    }
+    let header = Header {
+        url: document.url.clone(),
+        title: document.title.clone(),
+        retrieved_at: document.retrieved_at.clone(),
+        notes,
+    };
+    pack(&header, &document.blocks, start, command.max_tokens, command.json, |p| match &document.id {
+        Some(id) => format!("{id}:{}", p.to_text()),
+        None => p.to_text(),
+    })
+}
+
+/// A new document, starting where `--from` says.
+fn first(command: &Command, document: Document) -> Result<String, Failure> {
+    let start = match &command.from {
+        Some(text) => position(text.rsplit(':').next().unwrap_or(text))?,
+        None => Position::default(),
+    };
+    respond(command, &document, start)
 }
 
 fn run(command: &Command) -> Result<String, Failure> {
@@ -115,10 +154,17 @@ fn run(command: &Command) -> Result<String, Failure> {
     match command.verb.as_str() {
         "" | "help" | "--help" => Ok(HELP.to_string()),
         "version" | "--version" => Ok(format!("gorilla-web {}\n", env!("CARGO_PKG_VERSION"))),
-        "fetch" if command.words.len() == 1 => runtime()?.block_on(web_core::fetch(&words, &command.options)),
+        "fetch" if command.words.len() == 1 => first(command, runtime()?.block_on(web_core::fetch(&words, &command.options))?),
         "fetch" => Err(Failure::new(Status::InvalidRequest, "fetch takes exactly one URL")),
-        "search" => runtime()?.block_on(web_core::search(&words, &command.provider, command.limit, &command.options)),
-        "more" if command.words.len() == 1 => web_core::more(&words, &command.options),
+        "search" => {
+            let search = web_core::search(&words, &command.provider, command.limit, &command.options);
+            first(command, runtime()?.block_on(search)?)
+        }
+        "more" if command.words.len() == 1 => {
+            let bad = || Failure::new(Status::InvalidRequest, "not a cursor");
+            let (id, start) = words.split_once(':').ok_or_else(bad)?;
+            respond(command, &web_core::open(id)?, position(start)?)
+        }
         other => Err(Failure::new(Status::InvalidRequest, format!("unknown or incomplete command '{other}' (see gorilla-web --help)"))),
     }
 }
@@ -135,7 +181,7 @@ fn describe(failure: &Failure, json: bool) -> String {
         format!(
             "{{\"status\":\"{}\",\"detail\":{},\"retryable\":{retryable}{retry_after}}}",
             failure.status.code(),
-            web_core::json_string(&detail)
+            serde_json::to_string(&detail).unwrap_or_default()
         )
     } else {
         let retry_after = failure.retry_after.map(|s| format!(", retry after {s} s")).unwrap_or_default();
