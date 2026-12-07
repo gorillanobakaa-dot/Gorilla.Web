@@ -26,7 +26,7 @@ fn scripts_run_in_it() {
             let (kind, body) = if String::from_utf8_lossy(&request[..read]).starts_with("GET /data") {
                 ("text/plain", "words from a request".to_string())
             } else {
-                let script = "fetch('/data').then(r => r.text()).then(t => { document.body.insertAdjacentHTML('beforeend', '<p>Written by a script: ' + t + '</p>') })";
+                let script = "fetch('/data').then(r => r.text()).then(t => { document.body.insertAdjacentHTML('beforeend', '<p>Written by a script: ' + t + '</p><p>' + 'A sentence long enough to count as text. '.repeat(3) + '</p>') })";
                 ("text/html", format!("<title>t</title><body><script>{script}</script></body>"))
             };
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
