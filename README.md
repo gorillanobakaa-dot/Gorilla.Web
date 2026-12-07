@@ -167,17 +167,31 @@ The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run). 
 
 A restricted process for scripts, the human terminal browser (or any GUI), PDF and images, cookies
 and sessions, forms, HTTP/3, relevance ranking and duplicate removal inside a page, the persistent
-index, a `--stdio` agent protocol, wiring into Gorilla OpenCode or Fieldkit, and any check on macOS.
+index, a `--stdio` agent protocol, wiring into Fieldkit, and any check on macOS.
 
 ## Build
 
+You need [Rust](https://rustup.rs) and a C compiler (QuickJS is C): Visual Studio Build Tools on
+Windows, `gcc` or `clang` on Linux.
+
 ```
-fieldkit emerge run emerge/gorilla-web.yaml --var src=<this folder> --var exe=.exe
+git clone https://github.com/gorillanobakaa-dot/Gorilla.Web
+cd Gorilla.Web
+cargo build --release --locked
 ```
 
-`--mode release` also runs the tests. Without Fieldkit, `cargo build --release --locked` (a C
-compiler is needed for QuickJS). `.github/workflows/ci.yml` builds and tests on Windows and Linux;
-it has **not run yet**, because there is no remote repository.
+The program is `target/release/gorilla-web` (`gorilla-web.exe` on Windows). It is one file: copy it
+anywhere. `cargo test --release --locked` runs the tests; GitHub runs both on Windows and Linux for
+every change (`.github/workflows/ci.yml`). macOS is not tested.
+
+With Fieldkit: `fieldkit emerge run emerge/gorilla-web.yaml --var src=<this folder>`, and
+`--var exe=.exe` on Windows.
+
+## In Gorilla OpenCode
+
+[Gorilla OpenCode](https://github.com/gorillanobakaa-dot/Gorilla.Opencode) asks this program first
+for pages and web searches when it finds `gorilla-web` on PATH or, on Windows, in
+`%LOCALAPPDATA%\Programs\Gorilla.Web`. Without it, Gorilla OpenCode uses its own older routes.
 
 ## Layout
 
