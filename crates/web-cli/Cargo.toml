@@ -1,0 +1,14 @@
+[package]
+name = "web-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+web-core = { version = "0.1.0", path = "../web-core" }
+web-policy = { version = "0.1.0", path = "../web-policy" }
+
+[[bin]]
+name = "gorilla-web"
+path = "src/main.rs"
