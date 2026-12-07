@@ -16,6 +16,7 @@ pub use web_search::{DEFAULT_PROVIDER, PROVIDERS};
 const SEARCH_FRESH: Duration = Duration::from_secs(15 * 60);
 /// An engine that served a captcha or refused is left alone for this long.
 const REFUSED_PAUSE: Duration = Duration::from_secs(30 * 60);
+const PAUSED: &str = "paused after a recent refusal";
 /// Least time between two searches sent to one engine, across program runs.
 const ENGINE_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -156,7 +157,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
     for name in order {
         let engine = web_search::provider(name).expect("listed engine");
         if auto && age(&format!("refused-{name}")).is_some_and(|a| a < REFUSED_PAUSE) {
-            failed.push((name.to_string(), Failure::new(Status::AccessDenied, "paused after a recent refusal")));
+            failed.push((name.to_string(), Failure::new(Status::AccessDenied, PAUSED)));
             continue;
         }
         if let Some(since) = age(&format!("asked-{name}")) {
@@ -182,7 +183,14 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
 
     let list = failed
         .iter()
-        .map(|(name, f)| format!("{name} {}", if f.status == Status::Ok { "no results" } else { f.status.code() }))
+        .map(|(name, f)| {
+            let why = match f.status {
+                Status::Ok => "no results",
+                _ if f.detail == PAUSED => PAUSED,
+                status => status.code(),
+            };
+            format!("{name} {why}")
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let Some((engine, hits)) = found else {
