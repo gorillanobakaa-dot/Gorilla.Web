@@ -12,6 +12,7 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 unicode-width = "0.2.3"
 web-budget = { version = "0.1.0", path = "../web-budget" }
 web-core = { version = "0.1.0", path = "../web-core" }
+web-view = { path = "../web-view" }
 web-policy = { version = "0.1.0", path = "../web-policy" }
 
 [[bin]]

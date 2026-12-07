@@ -1,4 +1,4 @@
-# gorilla-web: one Rust workspace, one program. Only `fetch` uses the network (crates.io, the
+# gorilla-web: one Rust workspace, two programs. Only `fetch` uses the network (crates.io, the
 # locked versions). Tests are compiled in iterate mode and run only with --mode release.
 # Windows: --var exe=.exe
 name: gorilla-web
@@ -31,14 +31,14 @@ stages:
     run: {cmd: [cargo, build, --release, --offline, --locked], cwd: "{src}"}
     timeout: 1800
     inputs: ["{src}/crates/*/src/**/*.rs", "{src}/crates/*/src/**/*.js", "{src}/crates/*/Cargo.toml"]
-    outputs: ["{src}/target/release/gorilla-web{exe}"]
+    outputs: ["{src}/target/release/gorilla-web{exe}", "{src}/target/release/gorilla-web-window{exe}"]
     uses: [config, toolchain, inputs]
     needs: [crates]
 
   - id: checksums
     run:
       python: "fieldkit.emerge.stages:sha256sums"
-      args: {files: ["{src}/target/release/gorilla-web{exe}"], out: "{src}/target/release/SHA256SUMS"}
+      args: {files: ["{src}/target/release/gorilla-web{exe}", "{src}/target/release/gorilla-web-window{exe}"], out: "{src}/target/release/SHA256SUMS"}
     outputs: ["{src}/target/release/SHA256SUMS"]
     uses: []
     needs: [build]

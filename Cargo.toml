@@ -8,11 +8,13 @@ members = [
     "crates/web-budget",
     "crates/web-search",
     "crates/web-core",
+    "crates/web-view",
     "crates/web-cli",
+    "crates/web-window",
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
