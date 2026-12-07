@@ -23,4 +23,4 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo build --release --locked
-      - run: cargo test --release --locked
+      - run: cargo test --release --locked --no-fail-fast

@@ -161,7 +161,7 @@ system DNS resolver.
 | crates.io | build time only | Serves the versions in `Cargo.lock`; learns what is downloaded and from which address. |
 
 The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run). Licenses:
-[docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md). The project itself has no license yet.
+[docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md).
 
 ## Not in this version
 
@@ -192,6 +192,12 @@ With Fieldkit: `fieldkit emerge run emerge/gorilla-web.yaml --var src=<this fold
 [Gorilla OpenCode](https://github.com/gorillanobakaa-dot/Gorilla.Opencode) asks this program first
 for pages and web searches when it finds `gorilla-web` on PATH or, on Windows, in
 `%LOCALAPPDATA%\Programs\Gorilla.Web`. Without it, Gorilla OpenCode uses its own older routes.
+
+## License
+
+Copyright (C) 2026 gorillanobakaa-dot. [AGPL-3.0-or-later](LICENSE): you may use, change and share it.
+Whoever distributes it, or lets people use a changed version over a network, gives them its source
+under the same license. The libraries it contains keep their own licenses, listed above.
 
 ## Layout
 

@@ -11,7 +11,7 @@ A binary release has to carry the notices of what it includes. Points to note: `
 `selectors`, `dtoa-short` are MPL-2.0 (changes to their files must be published);
 `webpki-roots` is CDLA-Permissive-2.0.
 
-This project has no license of its own yet: that is the owner's decision.
+This project itself is AGPL-3.0-or-later (`LICENSE`).
 
 | Crate | Version | License |
 |-|-|-|

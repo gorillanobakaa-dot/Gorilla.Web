@@ -245,7 +245,8 @@ mod tests {
     fn every_page_fits_and_the_cursor_reaches_the_end() {
         let blocks = blocks();
         for json in [false, true] {
-            for max in [90usize, 150, 400, 5000] {
+            // The JSON around the text costs over 100 by itself.
+            for max in [if json { 200 } else { 90usize }, 400, 5000] {
                 let mut position = Position::default();
                 let mut seen = String::new();
                 for _ in 0..1000 {
@@ -277,6 +278,8 @@ mod tests {
     #[test]
     fn impossible_budget_is_an_error() {
         let failure = pack(&header(), &blocks(), Position::default(), 5, false, |p| p.to_text()).unwrap_err();
+        assert_eq!(failure.status, Status::BudgetTooSmall);
+        let failure = pack(&header(), &blocks(), Position::default(), 90, true, |p| p.to_text()).unwrap_err();
         assert_eq!(failure.status, Status::BudgetTooSmall);
     }
 }
