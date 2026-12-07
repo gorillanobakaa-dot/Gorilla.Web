@@ -517,12 +517,23 @@ mod tests {
     }
 
     #[test]
-    fn memory_and_stack_are_limited_and_the_host_is_not_reachable() {
+    fn the_host_is_not_reachable() {
+        let mut s = page("<script>document.title = [typeof require, typeof process, typeof std, typeof os].join()</script>");
+        run_all(&mut s);
+        assert!(s.html().unwrap().contains("undefined,undefined,undefined,undefined"));
+    }
+
+    #[test]
+    fn memory_and_stack_are_limited() {
+        // The engine may use 4 MiB of stack and a test thread has 2: the program's own size.
+        std::thread::Builder::new().stack_size(16 << 20).spawn(limited_memory_and_stack).unwrap().join().unwrap();
+    }
+
+    fn limited_memory_and_stack() {
         let limits = Limits { memory: 24 << 20, ..Limits::default() };
         let url = Url::parse("https://example.com/").unwrap();
         let mut s = Session::new(
-            "<script>const a=[];for(;;)a.push(new Array(10000).fill(1))</script><script>(function f(){f()})()</script>
-             <script>document.title = [typeof require, typeof process, typeof std, typeof os].join()</script>",
+            "<script>const a=[];for(;;)a.push(new Array(10000).fill(1))</script><script>(function f(){f()})()</script>",
             &url,
             "UA",
             limits,

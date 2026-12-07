@@ -167,7 +167,7 @@ The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run). 
 
 A restricted process for scripts, the human terminal browser (or any GUI), PDF and images, cookies
 and sessions, forms, HTTP/3, relevance ranking and duplicate removal inside a page, the persistent
-index, a `--stdio` agent protocol, wiring into Fieldkit, and any check on macOS.
+index, a `--stdio` agent protocol, and wiring into Fieldkit.
 
 ## Build
 
@@ -181,8 +181,8 @@ cargo build --release --locked
 ```
 
 The program is `target/release/gorilla-web` (`gorilla-web.exe` on Windows). It is one file: copy it
-anywhere. `cargo test --release --locked` runs the tests; GitHub runs both on Windows and Linux for
-every change (`.github/workflows/ci.yml`). macOS is not tested.
+anywhere. `cargo test --release --locked` runs the tests; GitHub runs both on Windows, Linux and
+an Intel Mac for every change (`.github/workflows/ci.yml`).
 
 With Fieldkit: `fieldkit emerge run emerge/gorilla-web.yaml --var src=<this folder>`, and
 `--var exe=.exe` on Windows.
