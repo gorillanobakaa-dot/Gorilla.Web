@@ -4,7 +4,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use web_budget::{pack, Header, Position};
-use web_core::{Document, NetLimits, Options, DEFAULT_PROVIDER, DEFAULT_USER_AGENT, PROVIDERS};
+use web_core::{Document, Js, NetLimits, Options, DEFAULT_PROVIDER, DEFAULT_USER_AGENT, PROVIDERS};
 use web_policy::{Failure, Status};
 
 const HELP: &str = "gorilla-web: fetch and search for coding agents
@@ -12,19 +12,24 @@ const HELP: &str = "gorilla-web: fetch and search for coding agents
   gorilla-web fetch URL        clean text of one page
   gorilla-web search WORDS     search results with the real site of each
   gorilla-web more CURSOR      the rest of a long response (no download)
+  gorilla-web download URL --output FILE
+                               save a file, print its SHA-256 (never overwrites or runs it)
   gorilla-web --version
 
 Options:
   --max-tokens N     limit for the whole response, estimated (default 2000)
   --json             one line of JSON instead of text
+  --js MODE          fetch: auto (default, when the HTML has little text), on, off
+  --third-party      fetch: let a page's scripts use other sites than its own
   --links            fetch: number links [n] in the text, addresses after it
+  --output FILE      download: the new file to write
   --from POSITION    fetch: start there (when a page could not be saved)
   --save-body FILE   fetch: also write the body as received to a local file
   --provider NAME    search: auto (default, tries engines in turn), duckduckgo, brave,
                      google, marginalia, bing, stackoverflow
   --limit N          search: number of results, 1 to 20 (default 8)
-  --timeout SECONDS  deadline including redirects (default 30)
-  --max-bytes N      largest decoded body (default 4194304)
+  --timeout SECONDS  deadline including redirects (default 30; download 600)
+  --max-bytes N      largest body (default 4194304; download 104857600)
   --user-agent S     default: a desktop Firefox string for this operating system
   --tokenizer ID     only 'estimate-v1' exists in this version
   --allow-private    permit loopback and private network addresses
@@ -41,6 +46,7 @@ struct Command {
     json: bool,
     /// Where to start in a page that could not be saved.
     from: Option<String>,
+    output: Option<std::path::PathBuf>,
     options: Options,
 }
 
@@ -55,6 +61,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
         max_tokens: 2000,
         json: false,
         from: None,
+        output: None,
         options: Options {
             user_agent: env("GORILLA_WEB_USER_AGENT").unwrap_or_else(|| DEFAULT_USER_AGENT.into()),
             limits: NetLimits::default(),
@@ -81,6 +88,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
             "--json" => command.json = true,
             "--links" => options.links = true,
             "--allow-private" => options.allow_private = true,
+            "--third-party" => options.third_party = true,
             "--help" | "--version" => command.verb = arg,
             _ => {
                 let value = args.next().ok_or_else(|| bad(format!("{arg} needs a value")))?;
@@ -88,6 +96,15 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
                 match arg.as_str() {
                     "--max-tokens" => command.max_tokens = number()?,
                     "--from" => command.from = Some(value),
+                    "--output" => command.output = Some(value.into()),
+                    "--js" => {
+                        options.js = match value.as_str() {
+                            "auto" => Js::Auto,
+                            "on" => Js::On,
+                            "off" => Js::Off,
+                            _ => return Err(bad("--js is auto, on or off".into())),
+                        }
+                    }
                     "--save-body" => options.save_body = Some(value.into()),
                     "--provider" => command.provider = value,
                     "--limit" => command.limit = number()?,
@@ -156,6 +173,22 @@ fn run(command: &Command) -> Result<String, Failure> {
         "version" | "--version" => Ok(format!("gorilla-web {}\n", env!("CARGO_PKG_VERSION"))),
         "fetch" if command.words.len() == 1 => first(command, runtime()?.block_on(web_core::fetch(&words, &command.options))?),
         "fetch" => Err(Failure::new(Status::InvalidRequest, "fetch takes exactly one URL")),
+        "download" => {
+            let path = command.output.as_deref().filter(|_| command.words.len() == 1);
+            let path = path.ok_or_else(|| Failure::new(Status::InvalidRequest, "download takes one URL and --output FILE"))?;
+            let done = runtime()?.block_on(web_core::download(&words, path, &command.options))?;
+            let file = path.display().to_string();
+            Ok(if command.json {
+                serde_json::json!({"status": "OK", "url": done.final_url.as_str(), "file": file, "bytes": done.bytes,
+                    "content_type": done.content_type, "sha256": done.sha256})
+                .to_string()
+            } else {
+                format!(
+                    "OK {}\nfile: {file}\nbytes: {}\ntype: {}\nsha256: {}\n",
+                    done.final_url, done.bytes, done.content_type, done.sha256
+                )
+            })
+        }
         "search" => {
             let search = web_core::search(&words, &command.provider, command.limit, &command.options);
             first(command, runtime()?.block_on(search)?)
@@ -191,6 +224,12 @@ fn describe(failure: &Failure, json: bool) -> String {
 }
 
 fn main() -> ExitCode {
+    // The script engine may use 4 MiB of stack; the main thread on Windows has only 1 MiB.
+    let worker = std::thread::Builder::new().stack_size(16 << 20).spawn(command_line);
+    worker.ok().and_then(|w| w.join().ok()).unwrap_or(ExitCode::FAILURE)
+}
+
+fn command_line() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let json = args.iter().any(|a| a == "--json");
     let (out, code) = match parse(args).and_then(|c| run(&c)) {

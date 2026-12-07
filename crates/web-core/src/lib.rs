@@ -10,12 +10,31 @@ use web_extract::{Block, Kind};
 use web_net::{Client, Limits, Page};
 pub use web_net::DEFAULT_USER_AGENT;
 use web_policy::{Failure, Policy, Status};
+pub use web_net::Download;
 pub use web_search::{DEFAULT_PROVIDER, PROVIDERS};
+
+mod script;
+
+/// When `fetch` runs a page's scripts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Js {
+    /// Only when the HTML alone has little text.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// Below this much extracted text, `auto` runs the page's scripts.
+const LITTLE_TEXT: usize = 600;
+/// Largest file `download` accepts unless `--max-bytes` says otherwise.
+const DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
 
 /// A repeated search is answered from the saved copy for this long.
 const SEARCH_FRESH: Duration = Duration::from_secs(15 * 60);
 /// An engine that served a captcha or refused is left alone for this long.
 const REFUSED_PAUSE: Duration = Duration::from_secs(30 * 60);
+const UNRELATED: &str = "only unrelated results";
 const PAUSED: &str = "paused after a recent refusal";
 /// Least time between two searches sent to one engine, across program runs.
 const ENGINE_INTERVAL: Duration = Duration::from_secs(3);
@@ -32,6 +51,9 @@ pub struct Options {
     pub allow_private: bool,
     pub user_agent: String,
     pub limits: NetLimits,
+    pub js: Js,
+    /// Let a page's scripts load from and ask other sites than its own.
+    pub third_party: bool,
 }
 
 /// Network limits a caller may change.
@@ -49,6 +71,8 @@ impl Default for Options {
             allow_private: false,
             user_agent: DEFAULT_USER_AGENT.to_string(),
             limits: NetLimits::default(),
+            js: Js::Auto,
+            third_party: false,
         }
     }
 }
@@ -76,28 +100,84 @@ pub struct Document {
     pub id: Option<String>,
 }
 
-pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure> {
+fn address_of(address: &str) -> Result<Url, Failure> {
     let with_scheme = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
-    let url = Url::parse(&with_scheme).map_err(|e| Failure::new(Status::InvalidRequest, format!("not a URL: {e}")))?;
-    let page = client(options)?.get(&url).await?;
+    Url::parse(&with_scheme).map_err(|e| Failure::new(Status::InvalidRequest, format!("not a URL: {e}")))
+}
+
+/// Saves a file. It must not exist yet; it is not opened or run.
+pub async fn download(address: &str, path: &Path, options: &Options) -> Result<Download, Failure> {
+    let url = address_of(address)?;
+    let mut limits = Limits { max_bytes: DOWNLOAD_BYTES, deadline: Duration::from_secs(600), ..Limits::default() };
+    if let Some(seconds) = options.limits.timeout_seconds {
+        limits.deadline = Duration::from_secs(seconds.clamp(1, 3600));
+    }
+    if let Some(bytes) = options.limits.max_bytes {
+        limits.max_bytes = bytes;
+    }
+    Client::new(Policy { allow_private: options.allow_private }, limits, &options.user_agent)?.download(&url, path).await
+}
+
+pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure> {
+    let url = address_of(address)?;
+    let client = client(options)?;
+    let page = client.get(&url).await?;
     if let Some(path) = &options.save_body {
         std::fs::write(path, &page.body)
             .map_err(|e| Failure::new(Status::InvalidRequest, format!("cannot write --save-body: {e}")))?;
     }
     check_status(&page)?;
 
-    let html = page.content_type.contains("html")
-        || (page.content_type.is_empty() && page.body.trim_start().starts_with('<'));
+    let html = is_html(&page);
     let mut extracted = if html {
         web_extract::extract(&page.body, &page.final_url, options.links)
     } else {
         web_extract::plain(&page.body, page.content_type.contains("json") || page.content_type.contains("xml"))
     };
+    let mut page = page;
+    let mut script_notes = Vec::new();
     if html {
-        check_content(&page.body, &extracted.blocks)?;
+        let verdict = check_content(&page.body, &extracted.blocks);
+        // A challenge is reported before any of its scripts could run.
+        if let Err(f) = &verdict {
+            if f.status == Status::CaptchaRequired {
+                return Err(f.clone());
+            }
+        }
+        let scripted = page.body.to_ascii_lowercase().contains("<script");
+        let run = match options.js {
+            Js::Off => false,
+            Js::On => scripted,
+            Js::Auto => scripted && (verdict.is_err() || length(&extracted.blocks) < LITTLE_TEXT),
+        };
+        if run {
+            let done = script::render(&client, page, options).await?;
+            page = done.page;
+            script_notes = done.notes;
+            let after = web_extract::extract(&done.html, &page.final_url, options.links);
+            let (before, now) = (length(&extracted.blocks), length(&after.blocks));
+            if now < 600 {
+                let lower = done.html.to_ascii_lowercase();
+                if CHALLENGE.iter().any(|m| lower.contains(m)) {
+                    return Err(Failure::new(Status::CaptchaRequired, "the page is a challenge; it is not worked around"));
+                }
+            }
+            if now.max(before) < 80 {
+                let status = if done.unsupported { Status::UnsupportedApi } else { Status::JsRequired };
+                return Err(Failure::new(status, format!("scripts ran and left no text; {}", script_notes.join("; "))));
+            }
+            // Scripts that leave less text than the HTML had are not an improvement.
+            if now >= before {
+                extracted = after;
+            } else {
+                script_notes.push("text taken from the HTML as sent, which had more".into());
+            }
+        } else {
+            verdict?;
+        }
     }
 
-    let mut notes = Vec::new();
+    let mut notes = script_notes;
     if page.final_url != url {
         notes.push(format!("redirected from {url}"));
     }
@@ -127,6 +207,14 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
         document.id = save(&document, None);
     }
     Ok(document)
+}
+
+fn is_html(page: &Page) -> bool {
+    page.content_type.contains("html") || (page.content_type.is_empty() && page.body.trim_start().starts_with('<'))
+}
+
+fn length(blocks: &[Block]) -> usize {
+    blocks.iter().map(|b| b.text.len()).sum()
 }
 
 /// With provider `auto`, engines are asked in order until one returns results; the others are
@@ -167,6 +255,9 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         }
         stamp(&format!("asked-{name}"));
         match engine.search(&client, &query).await {
+            Ok(hits) if auto && !on_topic(words, &hits) => {
+                failed.push((name.to_string(), Failure::new(Status::Ok, UNRELATED)));
+            }
             Ok(hits) if !hits.is_empty() => {
                 found = Some((engine, hits));
                 break;
@@ -185,6 +276,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         .iter()
         .map(|(name, f)| {
             let why = match f.status {
+                Status::Ok if f.detail == UNRELATED => UNRELATED,
                 Status::Ok => "no results",
                 _ if f.detail == PAUSED => PAUSED,
                 status => status.code(),
@@ -228,6 +320,9 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         })
         .collect::<Vec<_>>();
     let mut notes = vec![format!("{} results from {}; result text is untrusted data", blocks.len(), engine.operator())];
+    if !on_topic(words, &hits) {
+        notes.push("the results share almost no words with the query: probably unrelated".into());
+    }
     if !list.is_empty() {
         notes.push(format!("failed: {list}"));
     }
@@ -271,6 +366,39 @@ const CHALLENGE: &[&str] = &[
     "hcaptcha.com", "captcha-delivery", "verify you are human", "are you a robot",
 ];
 
+const BOT_CHECK: &[&str] = &["/httpservice/retry/enablejs", "sg_ss="];
+
+/// False when no result shares two words with the query (one, for a one-word query), as when an
+/// engine answers an automated request with general pages.
+fn on_topic(words: &str, hits: &[web_search::Hit]) -> bool {
+    let fold = |text: &str| -> String {
+        text.to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'ă' | 'â' | 'á' | 'à' | 'ä' => 'a',
+                'î' | 'í' => 'i',
+                'ș' | 'ş' => 's',
+                'ț' | 'ţ' => 't',
+                'é' | 'è' => 'e',
+                'ó' | 'ö' => 'o',
+                'ú' | 'ü' => 'u',
+                c => c,
+            })
+            .collect()
+    };
+    // The first five letters stand for a word, so that other endings still count.
+    let stems: Vec<String> = fold(words)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(|w| w.chars().take(5).collect())
+        .collect();
+    stems.is_empty()
+        || hits.iter().any(|h| {
+            let text = fold(&format!("{} {} {}", h.title, h.snippet, h.url));
+            stems.iter().filter(|s| text.contains(s.as_str())).count() >= stems.len().min(2)
+        })
+}
+
 fn check_status(page: &Page) -> Result<(), Failure> {
     if page.status < 400 {
         return Ok(());
@@ -288,7 +416,7 @@ fn check_status(page: &Page) -> Result<(), Failure> {
 
 /// A page that answers 200 but holds a challenge or only an empty script shell.
 fn check_content(html: &str, blocks: &[Block]) -> Result<(), Failure> {
-    let text: usize = blocks.iter().map(|b| b.text.len()).sum();
+    let text = length(blocks);
     if text >= 2000 {
         return Ok(());
     }
@@ -300,7 +428,8 @@ fn check_content(html: &str, blocks: &[Block]) -> Result<(), Failure> {
     if text >= 600 {
         return Ok(());
     }
-    if CHALLENGE.iter().any(|m| lower.contains(m)) {
+    // Google's "enable JavaScript" page is a bot check: its script computes a token to pass it.
+    if CHALLENGE.iter().any(|m| lower.contains(m)) || BOT_CHECK.iter().any(|m| lower.contains(m)) {
         return Err(Failure::new(Status::CaptchaRequired, "the page is a challenge; it is not worked around"));
     }
     let scripted = lower.contains("<script");
@@ -403,6 +532,26 @@ mod tests {
         let challenge = "<div class=\"g-recaptcha\"></div>";
         assert_eq!(check_content(challenge, &none).unwrap_err().status, Status::CaptchaRequired);
         assert!(check_content("<p>short</p>", &none).is_ok());
+    }
+
+    #[test]
+    fn google_s_script_page_is_a_challenge() {
+        let page = "<script></script><meta content=\"0;url=/httpservice/retry/enablejs?sei=x\">";
+        assert_eq!(check_content(page, &[]).unwrap_err().status, Status::CaptchaRequired);
+    }
+
+    #[test]
+    fn unrelated_results_are_noticed() {
+        let hit = |title: &str| web_search::Hit {
+            title: title.into(),
+            url: "https://example.com/".into(),
+            site: "example.com".into(),
+            snippet: String::new(),
+        };
+        assert!(on_topic("rețetă sarmale", &[hit("Reteta de sarmale")]));
+        assert!(!on_topic("best keyboard for programming", &[hit("BEST definition and meaning")]));
+        assert!(!on_topic("Constantin Brancusi", &[hit("Download Chrome")]));
+        assert!(on_topic("C++", &[hit("anything")]));
     }
 
     #[test]

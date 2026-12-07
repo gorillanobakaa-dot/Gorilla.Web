@@ -1,8 +1,9 @@
 # Gorilla.Web
 
-A small native Rust web reader for LLMs and coding agents. It fetches, cleans and returns a
-page or a result list within a token limit. This is the first thin slice of a larger plan, not a
-finished browser.
+A small native Rust web reader for LLMs and coding agents, meant to replace their separate
+search, fetch and download tools. It returns a page or a result list within a token limit, and a
+person can use it from a terminal. It runs page scripts in a small engine of its own. It is an
+early part of a larger plan, not a finished browser.
 
 ## Commands
 
@@ -10,6 +11,8 @@ finished browser.
 gorilla-web fetch https://doc.rust-lang.org/book/ch03-02-data-types.html --max-tokens 700
 gorilla-web search "how to cancel a tokio task" --limit 5
 gorilla-web more <cursor> --max-tokens 500
+gorilla-web fetch https://quotes.toscrape.com/js/ --js auto
+gorilla-web download https://example.com/file.zip --output file.zip
 gorilla-web --help
 ```
 
@@ -28,11 +31,55 @@ From the plan: `OK`, `PARTIAL`, `JS_REQUIRED`, `UNSUPPORTED_API`, `ACCESS_DENIED
 `CAPTCHA_REQUIRED`, `RATE_LIMITED`, `PROVIDER_AUTH_REQUIRED`, `TIMEOUT`, `BLOCKED_BY_POLICY`,
 `TOKENIZER_UNAVAILABLE`, `BUDGET_TOO_SMALL`, `OFFLINE_MISS`, `STALE`.
 Added, because the plan has no code for them: `NETWORK_ERROR`, `HTTP_ERROR`,
-`UNSUPPORTED_CONTENT`, `INVALID_REQUEST`. `UNSUPPORTED_API` and `STALE` are not produced yet.
+`UNSUPPORTED_CONTENT`, `INVALID_REQUEST`. `STALE` is not produced yet.
+
+## JavaScript
+
+`--js auto` (default) runs a page's scripts only when its HTML has little text; `on` runs them
+whenever there are any; `off` never does. The notes of the response say that scripts ran, how many
+requests they made, which hosts were blocked, which browser features are missing and the first
+script errors. `UNSUPPORTED_API` or `JS_REQUIRED` means scripts left no text.
+
+The engine is QuickJS NG (through `rquickjs`). The document model and Web APIs are written here
+(`crates/web-js/src/dom.js`) and are partial: no layout, styles, canvas, cookies sent, workers,
+`crypto`, WebSocket, `POST`, or upgrading of custom elements; observers never fire; `Intl` is a
+plain English stand-in; the clock of timers is virtual.
+
+Limits per page: 128 MiB of script memory, 4 MiB of stack, 3 s per run and 10 s of script time in
+all, 150 requests, 8 MiB, no new request after 20 s, 2 script navigations. An endless loop is
+interrupted.
+
+Scripts reach the network only through the same rules as everything else. In addition they may
+use only the page's own site (a guess from the host name, without the public suffix list) unless
+`--third-party` is given, which keeps most analytics and advertising out. With
+`--allow-private`, private addresses open up only for the page's own host.
+
+**The limits are not a sandbox.** QuickJS is C code running inside this program's process, with
+your user's rights. A bug in it that a hostile page can reach would not be contained. For pages
+you do not trust, use `--js off`. A separate, restricted process is not built yet.
+
+A captcha or bot check is detected before any script runs, and its script is not run. This
+includes Google's "enable JavaScript" page.
+
+| Page | Without scripts | With scripts, 2026-12-07 |
+|-|-|-|
+| quotes.toscrape.com/js | `JS_REQUIRED` | the quotes |
+| todomvc.com React example | `JS_REQUIRED` | the page's text |
+| crates.io crate page | `JS_REQUIRED` | **still fails**: the app ends on its own error page |
+| petstore.swagger.io | `JS_REQUIRED` | **still fails** |
+| hn.algolia.com | `JS_REQUIRED` | **still fails**: script time limit, third-party host |
+
+## Download
+
+`download URL --output FILE` stores the bytes as sent (no decompression) and prints their size and
+SHA-256. It never replaces an existing file, never opens or runs the file, removes its own partial
+file after a failure, and on Windows marks the file as coming from the internet. Same address
+rules; at most 100 MiB and 600 s unless `--max-bytes` and `--timeout` say otherwise.
+
 
 ## Network rules
 
-- GET only. No cookies, no proxy from the environment, no referrer.
+- GET only (page scripts too). No cookies sent, no proxy from the environment, no referrer.
 - Only `http` and `https`; no credentials in URLs.
 - Loopback, private, link-local, multicast and reserved addresses are refused. The check covers
   address literals, every DNS answer (the connection uses only checked answers) and every
@@ -57,9 +104,9 @@ Accept-Encoding: zstd, gzip, deflate, br
 ```
 
 The string is in one place (`crates/web-net`) and its version is updated by hand with a new build.
-`--user-agent` or `GORILLA_WEB_USER_AGENT` replaces it. The program is not Firefox: it runs no
-JavaScript, and its TLS and HTTP behavior are not Firefox's. It never changes identity after a
-refusal and never uses a crawler's name.
+`--user-agent` or `GORILLA_WEB_USER_AGENT` replaces it. The program is not Firefox: its script
+engine, TLS and HTTP behavior are not Firefox's, and scripts can tell. It does not imitate them
+further. It never changes identity after a refusal and never uses a crawler's name.
 
 ## Search
 
@@ -72,14 +119,19 @@ A captcha or refusal is not solved or bypassed; that engine is then left alone f
 Searches to one engine are at least 3 seconds apart, and the same search within 15 minutes is
 answered from the saved copy.
 
+An engine whose results share almost no words with the query is skipped by `auto`, and a note
+says so when it is asked by name. That is a word count, not a judgment of quality.
+
 | Engine | Seen on 2026-12-07 from this computer |
 |-|-|
-| `duckduckgo` | real results, then `CAPTCHA_REQUIRED` after several test searches |
-| `brave` | challenge, then `RATE_LIMITED`; its parser has **not** read a real result page |
-| `google` | `JS_REQUIRED`: waits for the JavaScript stage; parser not tried on a real page |
-| `marginalia` | real results, after doing what its wait page asks (wait 1 s, follow its link, once) |
-| `bing` | answers, but with general pages that miss the question |
+| `duckduckgo` | good results (person, news), then `CAPTCHA_REQUIRED` after a few searches |
+| `brave` | answers, but puts almost every result behind its own "Check this link" page, which is not passed: about one usable result; also `RATE_LIMITED` |
+| `google` | `JS_REQUIRED`; its script page is a bot check, so nothing is obtained. Not worked around |
+| `marginalia` | real results for programming and some general queries; nothing recognized for a Romanian one |
+| `bing` | answers with pages unrelated to the query |
 | `stackoverflow` (only by name) | public API, real results; long queries often find nothing |
+
+So general search from this computer is **not reliable** yet.
 
 Terms of automated use were not reviewed. Brave's `robots.txt` disallows `/search` for crawlers.
 No third-party parser code was copied; the parsers are written here.
@@ -95,25 +147,27 @@ use `fetch URL --from <next>` for their rest.
 ## Privacy and dependencies
 
 The program has no telemetry, update check or remote configuration. It contacts only what the
-command names, its redirects, and the system DNS resolver.
+command names, its redirects, what a fetched page's scripts ask for (see JavaScript), and the
+system DNS resolver.
 
 | Dependency | Does | Who acts, who learns |
 |-|-|-|
 | `reqwest`, `hyper`, `h2`, `tokio` | HTTP | Local code. The site contacted learns the request. |
 | `rustls`, `ring`, `webpki-roots` | TLS | Local code. Mozilla's root list decides who is trusted; it changes only with a rebuild. |
-| `scraper`, `html5ever` | HTML parsing | Local code. |
+| `scraper`, `html5ever`, `ego-tree` | HTML parsing | Local code. |
+| `rquickjs`, QuickJS NG | runs page scripts | Local code (C, compiled in). The code it runs comes from the page; what that asks for is limited as above, and each site asked learns the request. |
 | search engines | results | Each engine asked learns the query and the address; Bing is Microsoft, Google is Google. |
 | `url`, `encoding_rs`, `serde`, `serde_json`, compression crates | formats | Local code. |
 | crates.io | build time only | Serves the versions in `Cargo.lock`; learns what is downloaded and from which address. |
 
-The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run).
+The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run). Licenses:
+[docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md). The project itself has no license yet.
 
 ## Not in this version
 
-JavaScript, the human terminal browser (or any GUI), PDF and images, cookies and sessions, forms,
-HTTP/3, relevance ranking and duplicate removal inside a page, the persistent index, a
-`--stdio` agent protocol, wiring into Gorilla OpenCode or Fieldkit, and any build or check on
-Linux or macOS.
+A restricted process for scripts, the human terminal browser (or any GUI), PDF and images, cookies
+and sessions, forms, HTTP/3, relevance ranking and duplicate removal inside a page, the persistent
+index, a `--stdio` agent protocol, wiring into Gorilla OpenCode or Fieldkit, and any check on macOS.
 
 ## Build
 
@@ -121,10 +175,12 @@ Linux or macOS.
 fieldkit emerge run emerge/gorilla-web.yaml --var src=<this folder> --var exe=.exe
 ```
 
-`--mode release` also runs the tests. There is no CI because there is no remote repository.
+`--mode release` also runs the tests. Without Fieldkit, `cargo build --release --locked` (a C
+compiler is needed for QuickJS). `.github/workflows/ci.yml` builds and tests on Windows and Linux;
+it has **not run yet**, because there is no remote repository.
 
 ## Layout
 
 `crates/web-policy` (codes, URL and address rules), `web-net` (the only code that connects),
-`web-extract` (HTML to blocks), `web-budget` (token limit, cursors), `web-search` (providers),
+`web-extract` (HTML to blocks), `web-js` (script engine and DOM), `web-budget` (token limit, cursors), `web-search` (providers),
 `web-core` (fetch, search, more), `web-cli` (the program). `fixtures/` holds written test pages.

@@ -194,10 +194,12 @@ mod tests {
         for u in [
             "file:///etc/passwd", "ftp://example.com/", "http://localhost/", "http://a.localhost./",
             "http://127.1/", "http://0x7f.0.0.1/", "http://2130706433/", "http://[::1]/",
-            "https://user:pw@example.com/",
         ] {
             assert!(p.check_url(&Url::parse(u).unwrap()).is_err(), "{u}");
         }
+        let mut signed_in = Url::parse("https://example.com/").unwrap();
+        signed_in.set_username("name").unwrap();
+        assert!(p.check_url(&signed_in).is_err());
         assert!(p.check_url(&Url::parse("https://example.com/").unwrap()).is_ok());
         let open = Policy { allow_private: true };
         assert!(open.check_url(&Url::parse("http://127.0.0.1:8000/").unwrap()).is_ok());

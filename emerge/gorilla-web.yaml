@@ -30,7 +30,7 @@ stages:
   - id: build
     run: {cmd: [cargo, build, --release, --offline, --locked], cwd: "{src}"}
     timeout: 1800
-    inputs: ["{src}/crates/*/src/**/*.rs", "{src}/crates/*/Cargo.toml"]
+    inputs: ["{src}/crates/*/src/**/*.rs", "{src}/crates/*/src/**/*.js", "{src}/crates/*/Cargo.toml"]
     outputs: ["{src}/target/release/gorilla-web{exe}"]
     uses: [config, toolchain, inputs]
     needs: [crates]
@@ -53,7 +53,7 @@ stages:
   - id: test-compile
     run: {cmd: [cargo, test, --release, --offline, --locked, --no-run], cwd: "{src}"}
     timeout: 1800
-    inputs: ["{src}/crates/*/src/**/*.rs", "{src}/fixtures/*"]
+    inputs: ["{src}/crates/*/src/**/*.rs", "{src}/crates/*/src/**/*.js", "{src}/fixtures/*"]
     uses: [config, toolchain, inputs]
     needs: [crates]
     bucket: tests
@@ -61,7 +61,7 @@ stages:
   - id: test
     run: {cmd: [cargo, test, --release, --offline, --locked], cwd: "{src}"}
     timeout: 1800
-    inputs: ["{src}/crates/*/src/**/*.rs", "{src}/fixtures/*"]
+    inputs: ["{src}/crates/*/src/**/*.rs", "{src}/crates/*/src/**/*.js", "{src}/fixtures/*"]
     uses: [config, toolchain, inputs]
     needs: [crates]
     tier: release
