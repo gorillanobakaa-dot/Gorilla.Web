@@ -1,3 +1,412 @@
-pub mod net;
+//! The only code in the workspace that opens a connection. GET only, no cookies, no proxy.
 
-/// Gorilla Web network layer: HTTP fetching, proxying, and transport.
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header;
+use url::Url;
+use web_policy::{Failure, Policy, Status, BLOCKED};
+
+/// The browser identifies itself as desktop Firefox on this operating system (owner's
+/// decision). This is the one place that holds the string; `--user-agent` overrides it.
+macro_rules! firefox {
+    ($platform:literal) => {
+        concat!("Mozilla/5.0 (", $platform, "; rv:161.0) Gecko/20100101 Firefox/161.0")
+    };
+}
+#[cfg(windows)]
+pub const DEFAULT_USER_AGENT: &str = firefox!("Windows NT 10.0; Win64; x64");
+#[cfg(target_os = "macos")]
+pub const DEFAULT_USER_AGENT: &str = firefox!("Macintosh; Intel Mac OS X 10.15");
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const DEFAULT_USER_AGENT: &str = firefox!("X11; Linux x86_64");
+
+/// Sent with every request. `Accept-Encoding` is added by the HTTP library and lists
+/// exactly what it can decode.
+const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.5";
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub connect_timeout: Duration,
+    /// Deadline for the whole request including all redirects.
+    pub deadline: Duration,
+    pub max_redirects: usize,
+    /// Decoded (decompressed) body bytes.
+    pub max_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            connect_timeout: Duration::from_secs(10),
+            deadline: Duration::from_secs(30),
+            max_redirects: 5,
+            max_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub final_url: Url,
+    pub status: u16,
+    /// Lower case, without parameters.
+    pub content_type: String,
+    pub body: String,
+    pub no_store: bool,
+    pub retry_after: Option<u64>,
+}
+
+/// A file written by `download`.
+#[derive(Debug)]
+pub struct Download {
+    pub final_url: Url,
+    pub content_type: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+struct Guarded(Policy);
+
+impl Resolve for Guarded {
+    fn resolve(&self, name: Name) -> Resolving {
+        let policy = self.0;
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            // One restricted answer rejects the name: a mixed answer is how rebinding looks.
+            for addr in &found {
+                policy.check_ip(addr.ip()).map_err(|f| f.detail)?;
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    policy: Policy,
+    limits: Limits,
+}
+
+impl Client {
+    pub fn new(policy: Policy, limits: Limits, user_agent: &str) -> Result<Self, Failure> {
+        let bad = |e: String| Failure::new(Status::InvalidRequest, e);
+        // Certificates are verified against Mozilla's roots compiled into the program, so
+        // verification contacts nobody else (no OCSP or root download by the OS).
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| bad(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .user_agent(user_agent)
+            .no_proxy()
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(limits.connect_timeout)
+            .dns_resolver(Arc::new(Guarded(policy)))
+            .build()
+            .map_err(|e| bad(format!("cannot build the HTTP client: {e}")))?;
+        Ok(Client { http, policy, limits })
+    }
+
+    pub async fn get(&self, url: &Url) -> Result<Page, Failure> {
+        tokio::time::timeout(self.limits.deadline, self.follow(url))
+            .await
+            .unwrap_or_else(|_| Err(self.late()))
+    }
+
+    /// Streams a file to `path`, which must not exist yet. The bytes are stored as sent and
+    /// are never opened or run. A failed download leaves no file behind.
+    pub async fn download(&self, url: &Url, path: &Path) -> Result<Download, Failure> {
+        let mut created = false;
+        let result = tokio::time::timeout(self.limits.deadline, self.store(url, path, &mut created))
+            .await
+            .unwrap_or_else(|_| Err(self.late()));
+        if result.is_err() && created {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    async fn store(&self, url: &Url, path: &Path, created: &mut bool) -> Result<Download, Failure> {
+        let exists = |e: std::io::Error| Failure::new(Status::InvalidRequest, format!("cannot create {}: {e}", path.display()));
+        if path.symlink_metadata().is_ok() {
+            return Err(exists(std::io::ErrorKind::AlreadyExists.into()));
+        }
+        let (final_url, mut response) = self.open(url, true).await?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let kind = match status {
+                429 => Status::RateLimited,
+                401 | 403 | 451 => Status::AccessDenied,
+                _ => Status::HttpError,
+            };
+            return Err(Failure::new(kind, format!("HTTP {status}")));
+        }
+        if response.content_length().is_some_and(|n| n > self.limits.max_bytes as u64) {
+            return Err(self.too_big());
+        }
+        let content_type = header_text(&response, header::CONTENT_TYPE);
+        let write = |e: std::io::Error| Failure::new(Status::InvalidRequest, format!("cannot write {}: {e}", path.display()));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(exists)?;
+        *created = true;
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut bytes = 0u64;
+        while let Some(chunk) = response.chunk().await.map_err(describe)? {
+            bytes += chunk.len() as u64;
+            if bytes > self.limits.max_bytes as u64 {
+                return Err(self.too_big());
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk).map_err(write)?;
+        }
+        file.flush().map_err(write)?;
+        // Windows then treats the file as coming from the internet.
+        #[cfg(windows)]
+        {
+            let mut mark = path.as_os_str().to_owned();
+            mark.push(":Zone.Identifier");
+            let _ = std::fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        }
+        let sha256 = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Download { final_url, content_type, bytes, sha256 })
+    }
+
+    fn late(&self) -> Failure {
+        Failure::new(Status::Timeout, format!("no complete answer within {} s", self.limits.deadline.as_secs()))
+    }
+
+    fn too_big(&self) -> Failure {
+        Failure::new(
+            Status::BlockedByPolicy,
+            format!("{BLOCKED}: body is larger than {} bytes (--max-bytes)", self.limits.max_bytes),
+        )
+    }
+
+    /// Follows redirects, checking every address, and returns the first other answer.
+    async fn open(&self, first: &Url, as_stored: bool) -> Result<(Url, reqwest::Response), Failure> {
+        let mut url = first.clone();
+        for hop in 0..=self.limits.max_redirects {
+            self.policy.check_url(&url)?;
+            let mut request = self
+                .http
+                .get(url.clone())
+                .header(header::ACCEPT, ACCEPT)
+                .header(header::ACCEPT_LANGUAGE, ACCEPT_LANGUAGE);
+            if as_stored {
+                // No decompression: a .gz file must arrive as the .gz file.
+                request = request.header(header::ACCEPT_ENCODING, "identity");
+            }
+            let response = request.send().await.map_err(describe)?;
+            let status = response.status().as_u16();
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == self.limits.max_redirects {
+                    break;
+                }
+                let target = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| url.join(v).ok())
+                    .ok_or_else(|| Failure::new(Status::HttpError, format!("HTTP {status} without a usable Location")))?;
+                url = target;
+                continue;
+            }
+
+            return Ok((url, response));
+        }
+        Err(Failure::new(
+            Status::BlockedByPolicy,
+            format!("{BLOCKED}: more than {} redirects", self.limits.max_redirects),
+        ))
+    }
+
+    async fn follow(&self, first: &Url) -> Result<Page, Failure> {
+        let (url, mut response) = self.open(first, false).await?;
+        let status = response.status().as_u16();
+        let full_type = header_text(&response, header::CONTENT_TYPE);
+        let no_store = header_text(&response, header::CACHE_CONTROL).contains("no-store");
+        let retry_after = header_text(&response, header::RETRY_AFTER).trim().parse().ok();
+        let content_type = full_type.split(';').next().unwrap_or("").trim().to_string();
+
+        let textual = content_type.is_empty()
+            || content_type.starts_with("text/")
+            || ["json", "xml", "xhtml", "javascript"].iter().any(|k| content_type.contains(k));
+        if !textual && status < 400 {
+            return Err(Failure::new(
+                Status::UnsupportedContent,
+                format!("content type {content_type} is not read by this version"),
+            ));
+        }
+
+        // Content-Length counts transferred bytes; the loop below counts decoded ones.
+        if response.content_length().is_some_and(|n| n > self.limits.max_bytes as u64) {
+            return Err(self.too_big());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(describe)? {
+            if chunk.len() > self.limits.max_bytes - bytes.len() {
+                return Err(self.too_big());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        Ok(Page {
+            final_url: url,
+            status,
+            body: decode(&bytes, &full_type),
+            content_type,
+            no_store,
+            retry_after,
+        })
+    }
+}
+
+fn header_text(response: &reqwest::Response, name: header::HeaderName) -> String {
+    response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// Charset from the byte order mark, else the header, else the first `charset=` in the
+/// document head, else UTF-8.
+fn decode(bytes: &[u8], content_type: &str) -> String {
+    fn label_after(text: &str) -> Option<&str> {
+        let rest = &text[text.find("charset=")? + "charset=".len()..];
+        let rest = rest.trim_start_matches(['"', '\'', ' ']);
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || "-_:".contains(c))).unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]).to_ascii_lowercase();
+    let encoding = label_after(content_type)
+        .or_else(|| label_after(&head))
+        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(bytes).0.into_owned()
+}
+
+fn describe(error: reqwest::Error) -> Failure {
+    let mut chain = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(next) = source {
+        chain.push_str(": ");
+        chain.push_str(&next.to_string());
+        source = next.source();
+    }
+    if let Some(at) = chain.find(BLOCKED) {
+        return Failure::new(Status::BlockedByPolicy, &chain[at..]);
+    }
+    let status = if error.is_timeout() { Status::Timeout } else { Status::NetworkError };
+    let mut failure = Failure::new(status, chain);
+    if failure.detail.contains("certificate") {
+        // A bad certificate does not become good by trying again, and is never skipped.
+        failure.status = Status::AccessDenied;
+        failure.detail = format!("TLS certificate rejected: {}", failure.detail);
+    }
+    failure
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    /// A loopback server that answers each connection with the next canned response.
+    fn serve(responses: Vec<String>) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        url
+    }
+
+    fn ok(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    fn redirect(to: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    fn run(client: &Client, url: &Url) -> Result<Page, Failure> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(client.get(url))
+    }
+
+    fn client(allow_private: bool, limits: Limits) -> Client {
+        Client::new(Policy { allow_private }, limits, DEFAULT_USER_AGENT).unwrap()
+    }
+
+    #[test]
+    fn loopback_is_refused_by_default() {
+        let url = serve(vec![ok("hi")]);
+        let failure = run(&client(false, Limits::default()), &url).unwrap_err();
+        assert_eq!(failure.status, Status::BlockedByPolicy);
+        assert_eq!(run(&client(true, Limits::default()), &url).unwrap().body, "hi");
+    }
+
+    #[test]
+    fn redirects_are_rechecked_and_counted() {
+        let url = serve(vec![redirect("file:///etc/passwd")]);
+        let failure = run(&client(true, Limits::default()), &url).unwrap_err();
+        assert_eq!(failure.status, Status::BlockedByPolicy);
+
+        let url = serve(vec![redirect("/again"), redirect("/again")]);
+        let limits = Limits { max_redirects: 1, ..Limits::default() };
+        assert!(run(&client(true, limits), &url).unwrap_err().detail.contains("redirects"));
+    }
+
+    #[test]
+    fn size_and_time_are_limited() {
+        let url = serve(vec![ok(&"x".repeat(100))]);
+        let limits = Limits { max_bytes: 10, ..Limits::default() };
+        assert_eq!(run(&client(true, limits), &url).unwrap_err().status, Status::BlockedByPolicy);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); // never answers
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let limits = Limits { deadline: Duration::from_millis(300), ..Limits::default() };
+        assert_eq!(run(&client(true, limits), &url).unwrap_err().status, Status::Timeout);
+    }
+
+    #[test]
+    fn a_download_never_overwrites_and_leaves_no_partial_file() {
+        let dir = std::env::temp_dir().join(format!("gorilla-web-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.bin");
+        let get = |url: &Url, limits: Limits| {
+            let client = client(true, limits);
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(client.download(url, &path))
+        };
+        let small = Limits { max_bytes: 2, ..Limits::default() };
+        assert_eq!(get(&serve(vec![ok("abc")]), small).unwrap_err().status, Status::BlockedByPolicy);
+        assert!(!path.exists());
+        let done = get(&serve(vec![ok("abc")]), Limits::default()).unwrap();
+        assert_eq!(done.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(get(&serve(vec![ok("xyz")]), Limits::default()).unwrap_err().status, Status::InvalidRequest);
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn declared_charset_is_used() {
+        assert_eq!(decode(b"caf\xe9", "text/html; charset=windows-1252"), "caf\u{e9}");
+        assert_eq!(decode(b"<meta charset=\"iso-8859-2\">\xba", "text/html"), "<meta charset=\"iso-8859-2\">\u{15f}");
+    }
+}

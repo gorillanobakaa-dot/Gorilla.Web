@@ -1,0 +1,479 @@
+//! HTML to blocks. Each text node is emitted once; code keeps its whitespace.
+
+use scraper::{ElementRef, Html, Node, Selector};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Heading,
+    Text,
+    Code,
+    Table,
+    List,
+    Quote,
+    Link,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Block {
+    pub kind: Kind,
+    /// Markdown for headings, lists, tables and quotes; the exact source text for code.
+    pub text: String,
+    /// Language hint of a code block.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lang: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Extracted {
+    pub title: String,
+    pub blocks: Vec<Block>,
+    pub links: Vec<Block>,
+    /// Subtrees dropped as furniture or hidden content.
+    pub removed: usize,
+    /// True when only the page's main region was read.
+    pub main_only: bool,
+}
+
+/// With `number_links`, each link is followed by `[n]` in the text and `links` holds the
+/// address of each number, as lynx does.
+pub fn extract(html: &str, base: &Url, number_links: bool) -> Extracted {
+    let document = Html::parse_document(html);
+    let select = |css: &str| {
+        let selector = Selector::parse(css).expect("static selector");
+        document.select(&selector).collect::<Vec<_>>()
+    };
+    let base = select("base[href]")
+        .first()
+        .and_then(|e| e.value().attr("href"))
+        .and_then(|h| base.join(h).ok())
+        .unwrap_or_else(|| base.clone());
+    let title = select("title").first().map(|e| squeeze(&e.text().collect::<String>())).unwrap_or_default();
+
+    // The main region, when the page names one and it holds real text.
+    let main = ["main", "[role=main]", "article"].iter().find_map(|css| {
+        let found = select(css);
+        match found.as_slice() {
+            [one] if text_len(*one) > 200 => Some(*one),
+            _ => None,
+        }
+    });
+    let root = main.or_else(|| select("body").first().copied()).unwrap_or_else(|| document.root_element());
+
+    let mut walker = Walker { base, number_links, out: Extracted { title, main_only: main.is_some(), ..Default::default() }, inline: String::new() };
+    walker.children(root);
+    walker.flush();
+    walker.out
+}
+
+/// Plain text (and JSON, markdown) as one block per blank-line separated paragraph.
+pub fn plain(text: &str, code: bool) -> Extracted {
+    let text = text.replace("\r\n", "\n");
+    let blocks = text
+        .split("\n\n")
+        .map(|p| p.trim_matches('\n'))
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| Block { kind: if code { Kind::Code } else { Kind::Text }, text: p.to_string(), lang: String::new() })
+        .collect();
+    Extracted { blocks, ..Default::default() }
+}
+
+pub fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn text_len(element: ElementRef) -> usize {
+    element.text().map(|t| t.trim().len()).sum()
+}
+
+fn link_density(element: ElementRef) -> f32 {
+    let total = text_len(element);
+    if total == 0 {
+        return 1.0;
+    }
+    let selector = Selector::parse("a").expect("static selector");
+    element.select(&selector).map(text_len).sum::<usize>() as f32 / total as f32
+}
+
+const NEVER: &[&str] = &[
+    "script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed",
+    "button", "input", "select", "textarea", "dialog", "head", "audio", "video",
+];
+
+fn is_furniture(element: ElementRef) -> bool {
+    let value = element.value();
+    let name = value.name();
+    if NEVER.contains(&name) || value.attr("hidden").is_some() || value.attr("aria-hidden") == Some("true") {
+        return true;
+    }
+    let style: String = value.attr("style").unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+    if style.contains("display:none") || style.contains("visibility:hidden") {
+        return true;
+    }
+    let role = value.attr("role").unwrap_or("");
+    if name == "nav" || role == "navigation" || role == "search" {
+        return true;
+    }
+    // Asides, headers and footers can hold warnings and version notes, so they go only
+    // when they are mostly links.
+    let chrome = matches!(name, "aside" | "footer" | "header") || matches!(role, "banner" | "contentinfo" | "complementary");
+    chrome && link_density(element) > 0.5
+}
+
+struct Walker {
+    base: Url,
+    number_links: bool,
+    out: Extracted,
+    inline: String,
+}
+
+impl Walker {
+    fn push(&mut self, kind: Kind, text: String, lang: String) {
+        if !text.trim().is_empty() {
+            self.out.blocks.push(Block { kind, text, lang });
+        }
+    }
+
+    fn flush(&mut self) {
+        let text = tidy(&std::mem::take(&mut self.inline));
+        self.push(Kind::Text, text, String::new());
+    }
+
+    fn children(&mut self, element: ElementRef) {
+        for child in element.children() {
+            match child.value() {
+                Node::Text(text) => self.inline.push_str(&collapse(text)),
+                Node::Element(_) => {
+                    if let Some(child) = ElementRef::wrap(child) {
+                        self.element(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn element(&mut self, element: ElementRef) {
+        if is_furniture(element) {
+            self.out.removed += 1;
+            return;
+        }
+        match element.value().name() {
+            name @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
+                self.flush();
+                let level = usize::from(name.as_bytes()[1] - b'0');
+                let text = self.inline_text(element);
+                // Documentation sites hang a pilcrow or section anchor on every heading.
+                let text = text.trim_end_matches(['\u{b6}', '\u{a7}', '#', ' ']);
+                if !text.is_empty() {
+                    self.push(Kind::Heading, format!("{} {text}", "#".repeat(level)), String::new());
+                }
+            }
+            "pre" => {
+                self.flush();
+                let mut code = String::new();
+                code_text(element, &mut code);
+                let code = code.trim_matches(['\n', '\r']).trim_end().to_string();
+                self.push(Kind::Code, code, language(element));
+            }
+            "ul" | "ol" => {
+                self.flush();
+                let mut lines = Vec::new();
+                self.list(element, 0, &mut lines);
+                self.push(Kind::List, lines.join("\n"), String::new());
+            }
+            "table" => self.table(element),
+            "blockquote" => {
+                self.flush();
+                let text = self.inline_text(element);
+                if !text.is_empty() {
+                    self.push(Kind::Quote, format!("> {text}"), String::new());
+                }
+            }
+            "br" => self.inline.push('\n'),
+            "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "aside" | "figure"
+            | "figcaption" | "details" | "summary" | "dl" | "dt" | "dd" | "form" | "fieldset" | "hr" | "address" => {
+                self.flush();
+                self.children(element);
+                self.flush();
+            }
+            _ => {
+                let mut piece = String::new();
+                self.inline_element(element, &mut piece);
+                // A custom element may wrap whole blocks.
+                if has_blocks(element) {
+                    self.children(element);
+                } else {
+                    self.inline.push_str(&piece);
+                }
+            }
+        }
+    }
+
+    fn inline_text(&mut self, element: ElementRef) -> String {
+        let mut text = String::new();
+        self.inline_children(element, &mut text);
+        squeeze(&text)
+    }
+
+    fn inline_children(&mut self, element: ElementRef, out: &mut String) {
+        for child in element.children() {
+            match child.value() {
+                Node::Text(text) => out.push_str(&collapse(text)),
+                Node::Element(_) => {
+                    if let Some(child) = ElementRef::wrap(child) {
+                        if !is_furniture(child) {
+                            self.inline_element(child, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn inline_element(&mut self, element: ElementRef, out: &mut String) {
+        let value = element.value();
+        match value.name() {
+            "br" => out.push(' '),
+            "img" => {
+                if let Some(alt) = value.attr("alt").map(squeeze).filter(|a| !a.is_empty()) {
+                    out.push_str(&format!("[image: {alt}]"));
+                }
+            }
+            "code" | "kbd" | "samp" => {
+                let code = squeeze(&element.text().collect::<String>());
+                if !code.is_empty() {
+                    out.push_str(&format!("`{code}`"));
+                }
+            }
+            "a" => {
+                let start = out.len();
+                self.inline_children(element, out);
+                let labeled = !out[start..].trim().is_empty();
+                let number = if labeled { self.link(value.attr("href")) } else { None };
+                if let (true, Some(number)) = (self.number_links, number) {
+                    let end = out.trim_end().len();
+                    out.insert_str(end, &format!("[{number}]"));
+                }
+            }
+            "p" | "div" | "li" | "dt" | "dd" => {
+                out.push(' ');
+                self.inline_children(element, out);
+                out.push(' ');
+            }
+            _ => self.inline_children(element, out),
+        }
+    }
+
+    /// The link's number, counted from 1; one number per address.
+    fn link(&mut self, href: Option<&str>) -> Option<usize> {
+        let target = href.filter(|h| !h.starts_with('#')).and_then(|h| self.base.join(h).ok())?;
+        if !matches!(target.scheme(), "http" | "https") {
+            return None;
+        }
+        let suffix = format!("] {target}");
+        if let Some(at) = self.out.links.iter().position(|l| l.text.ends_with(&suffix)) {
+            return Some(at + 1);
+        }
+        let number = self.out.links.len() + 1;
+        self.out.links.push(Block { kind: Kind::Link, text: format!("[{number}{suffix}"), lang: String::new() });
+        Some(number)
+    }
+
+    fn list(&mut self, list: ElementRef, depth: usize, lines: &mut Vec<String>) {
+        let ordered = list.value().name() == "ol";
+        let mut number = 0;
+        for item in list.children().filter_map(ElementRef::wrap) {
+            if is_furniture(item) {
+                self.out.removed += 1;
+                continue;
+            }
+            number += 1;
+            let marker = if ordered { format!("{number}.") } else { "-".to_string() };
+            let mut text = String::new();
+            let mut nested = Vec::new();
+            let mut codes = Vec::new();
+            for child in item.children() {
+                match child.value() {
+                    Node::Text(t) => text.push_str(&collapse(t)),
+                    Node::Element(_) => {
+                        let Some(child) = ElementRef::wrap(child) else { continue };
+                        if is_furniture(child) {
+                            self.out.removed += 1;
+                        } else if matches!(child.value().name(), "ul" | "ol") {
+                            nested.push(child);
+                        } else if child.value().name() == "pre" {
+                            codes.push(child);
+                        } else {
+                            self.inline_element(child, &mut text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let text = squeeze(&text);
+            let indent = "  ".repeat(depth);
+            if !text.is_empty() {
+                lines.push(format!("{indent}{marker} {text}"));
+            }
+            for pre in codes {
+                let mut code = String::new();
+                code_text(pre, &mut code);
+                lines.push(format!("{indent}```\n{}\n{indent}```", code.trim_matches('\n').trim_end()));
+            }
+            for inner in nested {
+                self.list(inner, depth + 1, lines);
+            }
+        }
+    }
+
+    fn table(&mut self, table: ElementRef) {
+        let rows = Selector::parse("tr").expect("static selector");
+        let nested = Selector::parse("table, pre").expect("static selector");
+        // A table that holds tables or code is page layout, not data.
+        if table.select(&nested).next().is_some() {
+            self.flush();
+            self.children(table);
+            self.flush();
+            return;
+        }
+        self.flush();
+        let mut lines = Vec::new();
+        for row in table.select(&rows) {
+            if is_furniture(row) {
+                continue;
+            }
+            let cells: Vec<String> = row
+                .children()
+                .filter_map(ElementRef::wrap)
+                .filter(|c| matches!(c.value().name(), "td" | "th") && !is_furniture(*c))
+                .map(|c| self.inline_text(c).replace('|', "\\|"))
+                .collect();
+            if cells.iter().any(|c| !c.is_empty()) {
+                lines.push(format!("| {} |", cells.join(" | ")));
+            }
+        }
+        self.push(Kind::Table, lines.join("\n"), String::new());
+    }
+}
+
+fn has_blocks(element: ElementRef) -> bool {
+    let selector = Selector::parse("p, div, pre, ul, ol, table, h1, h2, h3, h4, h5, h6").expect("static selector");
+    element.select(&selector).next().is_some()
+}
+
+/// Whitespace runs become one space, keeping a leading and a trailing one.
+fn collapse(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() && c != '\u{a0}' {
+            space = true;
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    if space {
+        out.push(' ');
+    }
+    out
+}
+
+fn tidy(text: &str) -> String {
+    text.split('\n').map(squeeze).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// Text of a `pre` exactly as written. Line numbers and copy buttons are left out.
+fn code_text(element: ElementRef, out: &mut String) {
+    for child in element.children() {
+        match child.value() {
+            Node::Text(text) => out.push_str(text),
+            Node::Element(value) => {
+                let gutter = value.classes().any(|c| matches!(c, "line-number" | "line-numbers" | "linenos" | "lineno" | "gutter"));
+                if value.name() == "br" {
+                    out.push('\n');
+                } else if let Some(child) = ElementRef::wrap(child) {
+                    if !gutter && !matches!(value.name(), "button" | "script" | "style" | "svg") {
+                        // Some highlighters wrap each line in a block element with no newline.
+                        if matches!(value.name(), "div" | "li") && !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        code_text(child, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// From `language-x`, `lang-x`, `highlight-x` or rustdoc's `rust` class on the `pre`, its
+/// `code` child or its two nearest ancestors.
+fn language(pre: ElementRef) -> String {
+    let inside = pre.children().filter_map(ElementRef::wrap).filter(|e| e.value().name() == "code");
+    let around = pre.ancestors().take(2).filter_map(ElementRef::wrap);
+    for element in std::iter::once(pre).chain(inside).chain(around) {
+        for class in element.value().classes() {
+            for prefix in ["language-", "lang-", "highlight-source-", "highlight-"] {
+                if let Some(lang) = class.strip_prefix(prefix) {
+                    if !matches!(lang, "" | "default" | "none") {
+                        return lang.to_string();
+                    }
+                }
+            }
+            if class == "rust" {
+                return "rust".to_string();
+            }
+        }
+        if let Some(lang) = element.value().attr("data-lang") {
+            return lang.to_string();
+        }
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(html: &str) -> Extracted {
+        extract(html, &Url::parse("https://example.com/docs/page").unwrap(), false)
+    }
+
+    #[test]
+    fn documentation_fixture() {
+        let page = run(include_str!("../../../fixtures/docs.html"));
+        let all = page.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(page.main_only);
+        assert_eq!(page.title, "Install - Example Docs");
+        let code = page.blocks.iter().find(|b| b.kind == Kind::Code).unwrap();
+        assert_eq!(code.text, "fn main() {\n    if true {\n        println!(\"a < b\");\n    }\n}");
+        assert_eq!(code.lang, "rust");
+        assert!(all.contains("## Install"));
+        assert!(all.contains("Do **not**") || all.contains("Do not run this as root"));
+        assert!(all.contains("| Option | Default |\n| --jobs | 4 |"));
+        assert!(all.contains("- First step\n  - Nested step"));
+        assert!(all.contains("Use `cargo build` and read the guide."));
+        for gone in ["tracker", "color: red", "Home", "Products", "Hidden text"] {
+            assert!(!all.contains(gone), "{gone}");
+        }
+        assert_eq!(page.links[0].text, "[1] https://example.com/docs/guide");
+        let base = Url::parse("https://example.com/").unwrap();
+        let numbered = extract("<p><a href=/a>one</a>, <a href=/b>two</a>, <a href=/a>one</a></p>", &base, true);
+        assert_eq!(numbered.blocks[0].text, "one[1], two[2], one[1]");
+    }
+
+    #[test]
+    fn each_text_node_once() {
+        let page = run("<body><div><div><p>alpha <b>beta</b></p></div>tail</div></body>");
+        let texts: Vec<_> = page.blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, ["alpha beta", "tail"]);
+    }
+}

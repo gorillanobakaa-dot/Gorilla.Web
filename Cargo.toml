@@ -1,17 +1,23 @@
-[package]
-name = "gorilla-web"
-version = "0.1.0"
-edition = "2021"
-
-[[bin]]
-name = "gorilla-web"
-path = "src/main.rs"
-
 [workspace]
+resolver = "2"
 members = [
-    "crates/web-core",
     "crates/web-policy",
     "crates/web-net",
-    "crates/web-dom",
+    "crates/web-extract",
     "crates/web-js",
+    "crates/web-budget",
+    "crates/web-search",
+    "crates/web-core",
+    "crates/web-cli",
 ]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

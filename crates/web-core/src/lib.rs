@@ -1,3 +1,563 @@
-pub mod engine;
+//! The engine: fetch, search and reopen a saved document. It returns structured documents and
+//! does no output formatting, so any front end (CLI, terminal view, GUI) can use it.
 
-// Gorilla Web — browser core with full integration to Fieldkit and opencode.
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+use web_extract::{Block, Kind};
+use web_net::{Client, Limits, Page};
+pub use web_net::DEFAULT_USER_AGENT;
+use web_policy::{Failure, Policy, Status};
+pub use web_net::Download;
+pub use web_search::{DEFAULT_PROVIDER, PROVIDERS};
+
+mod script;
+
+/// When `fetch` runs a page's scripts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Js {
+    /// Only when the HTML alone has little text.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// Below this much extracted text, `auto` runs the page's scripts.
+const LITTLE_TEXT: usize = 600;
+/// Largest file `download` accepts unless `--max-bytes` says otherwise.
+const DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
+
+/// A repeated search is answered from the saved copy for this long.
+const SEARCH_FRESH: Duration = Duration::from_secs(15 * 60);
+/// An engine that served a captcha or refused is left alone for this long.
+const REFUSED_PAUSE: Duration = Duration::from_secs(30 * 60);
+const UNRELATED: &str = "only unrelated results";
+const PAUSED: &str = "paused after a recent refusal";
+/// Least time between two searches sent to one engine, across program runs.
+const ENGINE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Saved documents kept for `more`; the oldest are dropped above this number.
+const CACHE_ENTRIES: usize = 200;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Number links in the text and append their addresses after the content.
+    pub links: bool,
+    /// fetch: also write the body as received to this local file (never to the response).
+    pub save_body: Option<PathBuf>,
+    pub allow_private: bool,
+    pub user_agent: String,
+    pub limits: NetLimits,
+    pub js: Js,
+    /// Let a page's scripts load from and ask other sites than its own.
+    pub third_party: bool,
+}
+
+/// Network limits a caller may change.
+#[derive(Debug, Clone, Default)]
+pub struct NetLimits {
+    pub timeout_seconds: Option<u64>,
+    pub max_bytes: Option<usize>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            links: false,
+            save_body: None,
+            allow_private: false,
+            user_agent: DEFAULT_USER_AGENT.to_string(),
+            limits: NetLimits::default(),
+            js: Js::Auto,
+            third_party: false,
+        }
+    }
+}
+
+fn client(options: &Options) -> Result<Client, Failure> {
+    let mut limits = Limits::default();
+    if let Some(seconds) = options.limits.timeout_seconds {
+        limits.deadline = std::time::Duration::from_secs(seconds.clamp(1, 600));
+    }
+    if let Some(bytes) = options.limits.max_bytes {
+        limits.max_bytes = bytes.min(64 * 1024 * 1024);
+    }
+    Client::new(Policy { allow_private: options.allow_private }, limits, &options.user_agent)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Document {
+    pub url: String,
+    pub title: String,
+    pub retrieved_at: String,
+    pub notes: Vec<String>,
+    pub blocks: Vec<Block>,
+    /// Name of the saved copy; None when it may not be or could not be saved.
+    #[serde(skip)]
+    pub id: Option<String>,
+}
+
+fn address_of(address: &str) -> Result<Url, Failure> {
+    let with_scheme = if address.contains("://") { address.to_string() } else { format!("https://{address}") };
+    Url::parse(&with_scheme).map_err(|e| Failure::new(Status::InvalidRequest, format!("not a URL: {e}")))
+}
+
+/// Saves a file. It must not exist yet; it is not opened or run.
+pub async fn download(address: &str, path: &Path, options: &Options) -> Result<Download, Failure> {
+    let url = address_of(address)?;
+    let mut limits = Limits { max_bytes: DOWNLOAD_BYTES, deadline: Duration::from_secs(600), ..Limits::default() };
+    if let Some(seconds) = options.limits.timeout_seconds {
+        limits.deadline = Duration::from_secs(seconds.clamp(1, 3600));
+    }
+    if let Some(bytes) = options.limits.max_bytes {
+        limits.max_bytes = bytes;
+    }
+    Client::new(Policy { allow_private: options.allow_private }, limits, &options.user_agent)?.download(&url, path).await
+}
+
+pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure> {
+    let url = address_of(address)?;
+    let client = client(options)?;
+    let page = client.get(&url).await?;
+    if let Some(path) = &options.save_body {
+        std::fs::write(path, &page.body)
+            .map_err(|e| Failure::new(Status::InvalidRequest, format!("cannot write --save-body: {e}")))?;
+    }
+    check_status(&page)?;
+
+    let html = is_html(&page);
+    let mut extracted = if html {
+        web_extract::extract(&page.body, &page.final_url, options.links)
+    } else {
+        web_extract::plain(&page.body, page.content_type.contains("json") || page.content_type.contains("xml"))
+    };
+    let mut page = page;
+    let mut script_notes = Vec::new();
+    if html {
+        let verdict = check_content(&page.body, &extracted.blocks);
+        // A challenge is reported before any of its scripts could run.
+        if let Err(f) = &verdict {
+            if f.status == Status::CaptchaRequired {
+                return Err(f.clone());
+            }
+        }
+        let scripted = page.body.to_ascii_lowercase().contains("<script");
+        let run = match options.js {
+            Js::Off => false,
+            Js::On => scripted,
+            Js::Auto => scripted && (verdict.is_err() || length(&extracted.blocks) < LITTLE_TEXT),
+        };
+        if run {
+            let done = script::render(&client, page, options).await?;
+            page = done.page;
+            script_notes = done.notes;
+            let after = web_extract::extract(&done.html, &page.final_url, options.links);
+            let (before, now) = (length(&extracted.blocks), length(&after.blocks));
+            if now < 600 {
+                let lower = done.html.to_ascii_lowercase();
+                if CHALLENGE.iter().any(|m| lower.contains(m)) {
+                    return Err(Failure::new(Status::CaptchaRequired, "the page is a challenge; it is not worked around"));
+                }
+            }
+            if now.max(before) < 80 {
+                let status = if done.unsupported { Status::UnsupportedApi } else { Status::JsRequired };
+                return Err(Failure::new(status, format!("scripts ran and left no text; {}", script_notes.join("; "))));
+            }
+            // Scripts that leave less text than the HTML had are not an improvement.
+            if now >= before {
+                extracted = after;
+            } else {
+                script_notes.push("text taken from the HTML as sent, which had more".into());
+            }
+        } else {
+            verdict?;
+        }
+    }
+
+    let mut notes = script_notes;
+    if page.final_url != url {
+        notes.push(format!("redirected from {url}"));
+    }
+    if extracted.removed > 0 {
+        let main = if extracted.main_only { "main region only, " } else { "" };
+        notes.push(format!("{main}{} furniture or hidden parts dropped", extracted.removed));
+    }
+    if options.links {
+        if !extracted.links.is_empty() {
+            let title = Block { kind: Kind::Heading, text: "## Links".into(), lang: String::new() };
+            extracted.blocks.push(title);
+            extracted.blocks.append(&mut extracted.links);
+        }
+    } else if !extracted.links.is_empty() {
+        notes.push(format!("{} links left out (--links adds them)", extracted.links.len()));
+    }
+
+    let mut document = Document {
+        url: page.final_url.to_string(),
+        title: extracted.title,
+        retrieved_at: now(),
+        notes,
+        blocks: extracted.blocks,
+        id: None,
+    };
+    if !page.no_store {
+        document.id = save(&document, None);
+    }
+    Ok(document)
+}
+
+fn is_html(page: &Page) -> bool {
+    page.content_type.contains("html") || (page.content_type.is_empty() && page.body.trim_start().starts_with('<'))
+}
+
+fn length(blocks: &[Block]) -> usize {
+    blocks.iter().map(|b| b.text.len()).sum()
+}
+
+/// With provider `auto`, engines are asked in order until one returns results; the others are
+/// named in the notes. A captcha or refusal is never worked around.
+pub async fn search(words: &str, provider: &str, limit: usize, options: &Options) -> Result<Document, Failure> {
+    let words = words.trim();
+    if words.is_empty() || words.len() > 500 {
+        return Err(Failure::new(Status::InvalidRequest, "the query must have 1 to 500 bytes"));
+    }
+    if !PROVIDERS.contains(&provider) {
+        return Err(Failure::new(Status::InvalidRequest, format!("providers: {}", PROVIDERS.join(", "))));
+    }
+    let limit = limit.clamp(1, 20);
+    let id = name_of(&format!("search\n{provider}\n{limit}\n{words}"));
+    if age(&format!("{id}.json")).is_some_and(|a| a < SEARCH_FRESH) {
+        if let Ok(mut document) = open(&id) {
+            document.notes.push("saved copy of the same search, nothing was sent".into());
+            return Ok(document);
+        }
+    }
+
+    let auto = provider == DEFAULT_PROVIDER;
+    let order: &[&str] = if auto { web_search::ENGINES } else { std::slice::from_ref(&provider) };
+    let query = web_search::Query { words: words.to_string(), limit };
+    let client = client(options)?;
+    let mut failed: Vec<(String, Failure)> = Vec::new();
+    let mut found = None;
+    for name in order {
+        let engine = web_search::provider(name).expect("listed engine");
+        if auto && age(&format!("refused-{name}")).is_some_and(|a| a < REFUSED_PAUSE) {
+            failed.push((name.to_string(), Failure::new(Status::AccessDenied, PAUSED)));
+            continue;
+        }
+        if let Some(since) = age(&format!("asked-{name}")) {
+            if since < ENGINE_INTERVAL {
+                std::thread::sleep(ENGINE_INTERVAL - since);
+            }
+        }
+        stamp(&format!("asked-{name}"));
+        match engine.search(&client, &query).await {
+            Ok(hits) if auto && !on_topic(words, &hits) => {
+                failed.push((name.to_string(), Failure::new(Status::Ok, UNRELATED)));
+            }
+            Ok(hits) if !hits.is_empty() => {
+                found = Some((engine, hits));
+                break;
+            }
+            Ok(_) => failed.push((name.to_string(), Failure::new(Status::Ok, "no results"))),
+            Err(failure) => {
+                if matches!(failure.status, Status::CaptchaRequired | Status::AccessDenied | Status::RateLimited) {
+                    stamp(&format!("refused-{name}"));
+                }
+                failed.push((name.to_string(), failure));
+            }
+        }
+    }
+
+    let list = failed
+        .iter()
+        .map(|(name, f)| {
+            let why = match f.status {
+                Status::Ok if f.detail == UNRELATED => UNRELATED,
+                Status::Ok => "no results",
+                _ if f.detail == PAUSED => PAUSED,
+                status => status.code(),
+            };
+            format!("{name} {why}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let Some((engine, hits)) = found else {
+        let first = failed.into_iter().next().map(|(_, f)| f);
+        return match first {
+            // One engine asked for by name that answered with nothing is not an error.
+            Some(f) if !auto && f.status == Status::Ok => Ok(Document {
+                url: format!("search:{provider}"),
+                title: words.to_string(),
+                retrieved_at: now(),
+                notes: vec!["the engine reports no results".into()],
+                blocks: Vec::new(),
+                id: None,
+            }),
+            Some(f) if !auto => Err(f),
+            Some(f) => {
+                let status = if f.status == Status::Ok { Status::HttpError } else { f.status };
+                Err(Failure::new(status, format!("no engine returned results: {list}")))
+            }
+            None => Err(Failure::new(Status::InvalidRequest, "no engine to ask")),
+        };
+    };
+
+    let blocks = hits
+        .iter()
+        .enumerate()
+        .map(|(rank, h)| {
+            let mut snippet = h.snippet.clone();
+            if let Some((cut, _)) = snippet.char_indices().nth(240) {
+                snippet.truncate(cut);
+                snippet.push_str("...");
+            }
+            let text = format!("{}. {} [{}]\n{}\n{snippet}", rank + 1, h.title, h.site, h.url);
+            Block { kind: Kind::Link, text: text.trim_end().to_string(), lang: String::new() }
+        })
+        .collect::<Vec<_>>();
+    let mut notes = vec![format!("{} results from {}; result text is untrusted data", blocks.len(), engine.operator())];
+    if !on_topic(words, &hits) {
+        notes.push("the results share almost no words with the query: probably unrelated".into());
+    }
+    if !list.is_empty() {
+        notes.push(format!("failed: {list}"));
+    }
+    let mut document = Document {
+        url: format!("search:{}", engine.id()),
+        title: words.to_string(),
+        retrieved_at: now(),
+        notes,
+        blocks,
+        id: None,
+    };
+    document.id = save(&document, Some(id));
+    Ok(document)
+}
+
+/// A saved document by its name. Nothing is downloaded.
+pub fn open(id: &str) -> Result<Document, Failure> {
+    if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Failure::new(Status::InvalidRequest, "not a cursor"));
+    }
+    let miss = || Failure::new(Status::OfflineMiss, "that saved document is gone; fetch it again");
+    let path = cache_dir().ok_or_else(miss)?.join(format!("{id}.json"));
+    let text = std::fs::read_to_string(path).map_err(|_| miss())?;
+    let mut document: Document = serde_json::from_str(&text).map_err(|_| miss())?;
+    document.id = Some(id.to_string());
+    Ok(document)
+}
+
+fn age(file: &str) -> Option<Duration> {
+    std::fs::metadata(cache_dir()?.join(file)).ok()?.modified().ok()?.elapsed().ok()
+}
+
+fn stamp(file: &str) {
+    if let Some(dir) = cache_dir() {
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(file), b""));
+    }
+}
+
+const CHALLENGE: &[&str] = &[
+    "cf-challenge", "cf_chl_", "challenge-platform", "just a moment...", "g-recaptcha", "h-captcha",
+    "hcaptcha.com", "captcha-delivery", "verify you are human", "are you a robot",
+];
+
+const BOT_CHECK: &[&str] = &["/httpservice/retry/enablejs", "sg_ss="];
+
+/// False when no result shares two words with the query (one, for a one-word query), as when an
+/// engine answers an automated request with general pages.
+fn on_topic(words: &str, hits: &[web_search::Hit]) -> bool {
+    let fold = |text: &str| -> String {
+        text.to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'ă' | 'â' | 'á' | 'à' | 'ä' => 'a',
+                'î' | 'í' => 'i',
+                'ș' | 'ş' => 's',
+                'ț' | 'ţ' => 't',
+                'é' | 'è' => 'e',
+                'ó' | 'ö' => 'o',
+                'ú' | 'ü' => 'u',
+                c => c,
+            })
+            .collect()
+    };
+    // The first five letters stand for a word, so that other endings still count.
+    let stems: Vec<String> = fold(words)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(|w| w.chars().take(5).collect())
+        .collect();
+    stems.is_empty()
+        || hits.iter().any(|h| {
+            let text = fold(&format!("{} {} {}", h.title, h.snippet, h.url));
+            stems.iter().filter(|s| text.contains(s.as_str())).count() >= stems.len().min(2)
+        })
+}
+
+fn check_status(page: &Page) -> Result<(), Failure> {
+    if page.status < 400 {
+        return Ok(());
+    }
+    let body = page.body.to_ascii_lowercase();
+    let challenged = CHALLENGE.iter().any(|m| body.contains(m));
+    let status = match page.status {
+        429 => Status::RateLimited,
+        401 | 403 | 503 if challenged => Status::CaptchaRequired,
+        401 | 403 | 451 => Status::AccessDenied,
+        _ => Status::HttpError,
+    };
+    Err(Failure { retry_after: page.retry_after, ..Failure::new(status, format!("HTTP {}", page.status)) })
+}
+
+/// A page that answers 200 but holds a challenge or only an empty script shell.
+fn check_content(html: &str, blocks: &[Block]) -> Result<(), Failure> {
+    let text = length(blocks);
+    if text >= 2000 {
+        return Ok(());
+    }
+    let lower = html.to_ascii_lowercase();
+    // Brave's challenge is a page of explanation, longer than the usual shell.
+    if lower.contains("schedule a captcha for you") {
+        return Err(Failure::new(Status::CaptchaRequired, "the page is a challenge; it is not worked around"));
+    }
+    if text >= 600 {
+        return Ok(());
+    }
+    // Google's "enable JavaScript" page is a bot check: its script computes a token to pass it.
+    if CHALLENGE.iter().any(|m| lower.contains(m)) || BOT_CHECK.iter().any(|m| lower.contains(m)) {
+        return Err(Failure::new(Status::CaptchaRequired, "the page is a challenge; it is not worked around"));
+    }
+    let scripted = lower.contains("<script");
+    let asks = ["enable javascript", "requires javascript", "javascript is required", "javascript is disabled"]
+        .iter()
+        .any(|m| lower.contains(m));
+    if scripted && (asks || text < 80) {
+        return Err(Failure::new(Status::JsRequired, format!("only {text} characters of text without running scripts")));
+    }
+    Ok(())
+}
+
+/// `GORILLA_WEB_CACHE`, else `gorilla-web-data` beside the program when that folder
+/// exists (portable use), else the user's cache folder.
+pub fn cache_dir() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = var("GORILLA_WEB_CACHE") {
+        return Some(dir);
+    }
+    let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("gorilla-web-data")));
+    if let Some(dir) = beside.filter(|d| d.is_dir()) {
+        return Some(dir);
+    }
+    if cfg!(windows) {
+        return Some(var("LOCALAPPDATA")?.join("Gorilla.Web").join("cache"));
+    }
+    if cfg!(target_os = "macos") {
+        return Some(var("HOME")?.join("Library/Caches/gorilla-web"));
+    }
+    var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache"))).map(|d| d.join("gorilla-web"))
+}
+
+/// FNV-1a: an identifier, not a security boundary.
+fn name_of(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+fn save(document: &Document, id: Option<String>) -> Option<String> {
+    let text = serde_json::to_string(document).ok()?;
+    let id = id.unwrap_or_else(|| name_of(&text));
+    let dir = cache_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::write(dir.join(format!("{id}.json")), text).ok()?;
+    prune(&dir);
+    Some(id)
+}
+
+/// Removes only files named like the ones `save` writes.
+fn prune(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut saved: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".json").is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    saved.sort();
+    let extra = saved.len().saturating_sub(CACHE_ENTRIES);
+    for (_, path) in saved.into_iter().take(extra) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn now() -> String {
+    utc(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+}
+
+/// RFC 3339 in UTC (civil date from days, after Howard Hinnant's algorithm).
+fn utc(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64 + 719_468;
+    let rest = seconds % 86_400;
+    let era = days / 146_097;
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(951_826_154), "2000-02-29T12:09:14Z");
+    }
+
+    #[test]
+    fn script_shells_and_challenges_are_named() {
+        let none: [Block; 0] = [];
+        assert_eq!(check_content("<script></script>", &none).unwrap_err().status, Status::JsRequired);
+        let challenge = "<div class=\"g-recaptcha\"></div>";
+        assert_eq!(check_content(challenge, &none).unwrap_err().status, Status::CaptchaRequired);
+        assert!(check_content("<p>short</p>", &none).is_ok());
+    }
+
+    #[test]
+    fn google_s_script_page_is_a_challenge() {
+        let page = "<script></script><meta content=\"0;url=/httpservice/retry/enablejs?sei=x\">";
+        assert_eq!(check_content(page, &[]).unwrap_err().status, Status::CaptchaRequired);
+    }
+
+    #[test]
+    fn unrelated_results_are_noticed() {
+        let hit = |title: &str| web_search::Hit {
+            title: title.into(),
+            url: "https://example.com/".into(),
+            site: "example.com".into(),
+            snippet: String::new(),
+        };
+        assert!(on_topic("rețetă sarmale", &[hit("Reteta de sarmale")]));
+        assert!(!on_topic("best keyboard for programming", &[hit("BEST definition and meaning")]));
+        assert!(!on_topic("Constantin Brancusi", &[hit("Download Chrome")]));
+        assert!(on_topic("C++", &[hit("anything")]));
+    }
+
+    #[test]
+    fn a_cursor_cannot_name_a_path() {
+        for id in ["../secret", "0123456789abcde/", "nothing"] {
+            assert_eq!(open(id).unwrap_err().status, Status::InvalidRequest);
+        }
+    }
+}
