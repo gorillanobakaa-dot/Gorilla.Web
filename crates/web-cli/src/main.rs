@@ -7,8 +7,12 @@ use web_budget::{pack, Header, Position};
 use web_core::{Document, Js, NetLimits, Options, DEFAULT_PROVIDER, DEFAULT_USER_AGENT, PROVIDERS};
 use web_policy::{Failure, Status};
 
-const HELP: &str = "gorilla-web: fetch and search for coding agents
+mod view;
 
+const HELP: &str = "gorilla-web: fetch and search for coding agents, and a view for people
+
+  gorilla-web open [URL or WORDS]
+                               the terminal view, for people; also without any words
   gorilla-web fetch URL        clean text of one page
   gorilla-web search WORDS     search results with the real site of each
   gorilla-web more CURSOR      the rest of a long response (no download)
@@ -34,7 +38,8 @@ Options:
   --tokenizer ID     only 'estimate-v1' exists in this version
   --allow-private    permit loopback and private network addresses
 
-Environment: GORILLA_WEB_USER_AGENT, GORILLA_WEB_PROVIDER, GORILLA_WEB_CACHE
+Environment: GORILLA_WEB_USER_AGENT, GORILLA_WEB_PROVIDER, GORILLA_WEB_CACHE,
+GORILLA_WEB_LANG (open: ro or en; default: the language of the system)
 ";
 
 struct Command {
@@ -169,6 +174,10 @@ fn run(command: &Command) -> Result<String, Failure> {
             .map_err(|e| Failure::new(Status::NetworkError, format!("cannot start: {e}")))
     };
     match command.verb.as_str() {
+        // Started from a file manager or typed alone by a person, not by a script.
+        verb if verb == "open" || (verb.is_empty() && view::possible()) => {
+            view::run(&words, &command.provider, command.limit, &command.options).map(|()| String::new())
+        }
         "" | "help" | "--help" => Ok(HELP.to_string()),
         "version" | "--version" => Ok(format!("gorilla-web {}\n", env!("CARGO_PKG_VERSION"))),
         "fetch" if command.words.len() == 1 => first(command, runtime()?.block_on(web_core::fetch(&words, &command.options))?),
@@ -237,7 +246,7 @@ fn command_line() -> ExitCode {
         Err(failure) => (describe(&failure, json), ExitCode::from(1)),
     };
     let mut stdout = std::io::stdout().lock();
-    let newline = if out.ends_with('\n') { "" } else { "\n" };
+    let newline = if out.is_empty() || out.ends_with('\n') { "" } else { "\n" };
     // A closed pipe is the reader's choice, not an error worth a panic.
     let _ = write!(stdout, "{out}{newline}");
     code

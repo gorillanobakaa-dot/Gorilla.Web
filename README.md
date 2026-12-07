@@ -14,11 +14,23 @@ gorilla-web more <cursor> --max-tokens 500
 gorilla-web fetch https://quotes.toscrape.com/js/ --js auto
 gorilla-web download https://example.com/file.zip --output file.zip
 gorilla-web --help
+gorilla-web open
 ```
 
 Output is compact text; `--json` gives one line of JSON. A long answer ends with `next:` (JSON:
 `next`). `more` with that cursor returns the rest from the local cache without downloading.
 Exit code 0 means content, 1 means a status code and a short reason.
+
+## Terminal view
+
+`gorilla-web open`, or `gorilla-web` alone in a terminal, shows pages as text with one line to type
+in: words search the web, an address opens a page, a number opens that link, `d5` saves link 5 in
+Downloads, `/word` finds in the page, `q` leaves. `F1` lists the keys. The text is Romanian or
+English, after the system's language.
+
+Before a number is opened, the line above shows where it leads. Codes in a page that a terminal
+would obey are dropped. Menus and other page furniture are left out, with their links. There are no
+pictures, forms or sign-ins.
 
 ## Token limit
 
@@ -136,8 +148,10 @@ word count, not a judgment of quality.
 | `google` (only by name) | `JS_REQUIRED`; its script page is a bot check, so nothing is obtained. Not worked around |
 | `stackoverflow` (only by name) | public API, real results; long queries often find nothing |
 
-With `duckduckgo` behind a captcha and `brave` limiting, 9 of 10 different searches still gave results
-about the query, in 1 to 4 seconds; one (pharmacies open at night in a Romanian city) gave none. Local
+Of 10 different searches 9 gave results about the query, in 1 to 4 seconds. In 8 of the 10, `duckduckgo`
+asked for a captcha and `brave` was limiting; 7 of those 8 gave results, and one (pharmacies open at
+night in a Romanian city) gave none. Sharing words is not being right: a search for the latest Python
+release gave old ones. Local
 questions and news in Romanian are the weak part.
 
 The RSS searches of Bing and Google News also answer, but their text allows only personal feed
