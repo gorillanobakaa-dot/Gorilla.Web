@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
-use web_extract::{Block, Kind};
+pub use web_extract::{Block, Kind};
 use web_net::{Client, Limits, Page};
 pub use web_net::DEFAULT_USER_AGENT;
 use web_policy::{Failure, Policy, Status};

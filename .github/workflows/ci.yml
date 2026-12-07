@@ -57,6 +57,9 @@ jobs:
           cd target/${{ matrix.target }}/release
           ./gorilla-web --version
           ./gorilla-web fetch https://example.com --js off
+      - name: The terminal view opens, reads a page and leaves
+        if: runner.os != 'Windows'
+        run: python3 tests/terminal_view.py target/${{ matrix.target }}/release/gorilla-web
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gorilla-web-${{ matrix.name }}
