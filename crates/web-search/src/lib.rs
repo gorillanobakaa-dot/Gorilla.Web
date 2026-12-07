@@ -261,7 +261,7 @@ pub struct Wikipedia;
 pub fn wikipedia_language(words: &str) -> &'static str {
     let words = words.to_lowercase();
     let romanian = words.contains(['ă', 'ș', 'ț', 'ş', 'ţ', 'â', 'î'])
-        || words.split_whitespace().any(|w| matches!(w, "pentru" | "unde" | "sunt" | "cand" | "vremea" | "maine" | "reteta"));
+        || words.split_whitespace().any(|w| matches!(w, "pentru" | "unde" | "sunt" | "cand" | "cine" | "din" | "vremea" | "maine" | "reteta"));
     if romanian { "ro" } else { "en" }
 }
 
