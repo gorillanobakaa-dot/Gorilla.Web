@@ -1,0 +1,17 @@
+[package]
+name = "gorilla-web"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "gorilla-web"
+path = "src/main.rs"
+
+[workspace]
+members = [
+    "crates/web-core",
+    "crates/web-policy",
+    "crates/web-net",
+    "crates/web-dom",
+    "crates/web-js",
+]
