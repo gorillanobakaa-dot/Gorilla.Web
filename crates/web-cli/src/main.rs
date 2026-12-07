@@ -25,8 +25,8 @@ Options:
   --output FILE      download: the new file to write
   --from POSITION    fetch: start there (when a page could not be saved)
   --save-body FILE   fetch: also write the body as received to a local file
-  --provider NAME    search: auto (default, tries engines in turn), duckduckgo, brave,
-                     google, marginalia, bing, stackoverflow
+  --provider NAME    search: auto (default, asks engines until there are enough results),
+                     duckduckgo, brave, seznam, marginalia, wikipedia, bing, google, stackoverflow
   --limit N          search: number of results, 1 to 20 (default 8)
   --timeout SECONDS  deadline including redirects (default 30; download 600)
   --max-bytes N      largest body (default 4194304; download 104857600)

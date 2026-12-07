@@ -111,29 +111,40 @@ further. It never changes identity after a refusal and never uses a crawler's na
 ## Search
 
 Engines are asked directly, with no account, key or service in between. The default `auto` asks
-them in this order and stops at the first with results, naming the ones that failed:
-`duckduckgo`, `brave`, `google`, `marginalia`, `bing`. **Each engine asked sees the query, your IP
+them in this order until it has 5 results about the query (or the number asked for, if less), joins
+the results and names the engines that failed: `duckduckgo`, `brave`, `seznam`, `marginalia`,
+`wikipedia`, `bing`. **Each engine asked sees the query, your IP
 address and the user agent.** `--provider NAME` asks only that one.
 
 A captcha or refusal is not solved or bypassed; that engine is then left alone for 30 minutes.
 Searches to one engine are at least 3 seconds apart, and the same search within 15 minutes is
 answered from the saved copy.
 
-An engine whose results share almost no words with the query is skipped by `auto`, and a note
-says so when it is asked by name. That is a word count, not a judgment of quality.
+The answers of `duckduckgo` and `brave` are kept whole when one result is about the query. From the
+others, `auto` keeps only results with two of its words and at least three in five, counting words
+of four letters or more. With several engines, results with more of the words come first. That is a
+word count, not a judgment of quality.
 
 | Engine | Seen on 2026-12-07 from this computer |
 |-|-|
 | `duckduckgo` | good results (person, news), then `CAPTCHA_REQUIRED` after a few searches |
 | `brave` | answers, but puts almost every result behind its own "Check this link" page, which is not passed: about one usable result; also `RATE_LIMITED` |
-| `google` | `JS_REQUIRED`; its script page is a bot check, so nothing is obtained. Not worked around |
+| `seznam` | a Czech engine with its own index; answered all of about 20 searches. Good for people, medicine and programming, weak for Romanian local questions, and it prefers Czech pages. Advertisements are left out |
 | `marginalia` | real results for programming and some general queries; nothing recognized for a Romanian one |
+| `wikipedia` | public API; articles only, Romanian when the query looks Romanian, else English |
 | `bing` | answers with pages unrelated to the query |
+| `google` (only by name) | `JS_REQUIRED`; its script page is a bot check, so nothing is obtained. Not worked around |
 | `stackoverflow` (only by name) | public API, real results; long queries often find nothing |
 
-So general search from this computer is **not reliable** yet.
+With `duckduckgo` behind a captcha and `brave` limiting, 9 of 10 different searches still gave results
+about the query, in 1 to 4 seconds; one (pharmacies open at night in a Romanian city) gave none. Local
+questions and news in Romanian are the weak part.
 
-Terms of automated use were not reviewed. Brave's `robots.txt` disallows `/search` for crawlers.
+The RSS searches of Bing and Google News also answer, but their text allows only personal feed
+readers, so they are not used.
+
+Terms of automated use were not reviewed. The `robots.txt` of Brave and of Seznam disallow
+their result pages for crawlers; this program sends one request for one search and opens no result.
 No third-party parser code was copied; the parsers are written here.
 
 ## Local data
