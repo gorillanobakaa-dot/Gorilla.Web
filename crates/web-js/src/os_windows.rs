@@ -189,7 +189,8 @@ pub fn spawn(program: &Path, verb: &str, memory: usize) -> Result<(Process, Box<
             let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT;
             // The current directory is one the child may enter.
             let directory = wide(root.as_ref());
-            if CreateProcessW(
+            let mut tries = 0;
+            while CreateProcessW(
                 application.as_ptr(),
                 command.as_mut_ptr(),
                 null(),
@@ -202,7 +203,13 @@ pub fn spawn(program: &Path, verb: &str, memory: usize) -> Result<(Process, Box<
                 &mut made,
             ) == 0
             {
-                return Err(failed("start"));
+                let error = std::io::Error::last_os_error();
+                // "Not found" while another first run is still registering the profile.
+                if error.raw_os_error() != Some(2) || tries == 30 {
+                    return Err(format!("start: {error}"));
+                }
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             let mut process = Process { process: OwnedHandle::from_raw_handle(made.hProcess), _job: job };
             let thread = OwnedHandle::from_raw_handle(made.hThread);
