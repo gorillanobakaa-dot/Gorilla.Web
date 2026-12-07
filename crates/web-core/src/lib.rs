@@ -17,6 +17,13 @@ pub use web_search::{DEFAULT_PROVIDER, PROVIDERS};
 
 mod script;
 
+pub use web_js::sandbox::{serve_if_child as serve_if_script_process, Probe};
+
+/// Tries the restricted script process: what restricts it, and what it could still do.
+pub fn sandbox_check() -> Result<(&'static str, Probe), String> {
+    web_js::sandbox::check().map(|found| (web_js::sandbox::MEANS, found))
+}
+
 /// When `fetch` runs a page's scripts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Js {

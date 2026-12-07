@@ -1,6 +1,7 @@
 //! A page's scripts in an embedded QuickJS NG engine, with memory, stack and time limits.
-//! This crate opens no connection and touches no file: it asks its caller for each resource.
-//! The limits are not a sandbox: the engine runs in the program's own process.
+//! The engine opens no connection and touches no file: it asks its caller for each resource.
+//! The limits are not a sandbox; programs use `sandbox::Sandboxed`, which runs it in a restricted
+//! process of its own.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -14,12 +15,15 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Runtime};
 use scraper::{ElementRef, Html, Node};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
+pub mod sandbox;
+
 const DOM: &str = include_str!("dom.js");
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Limits {
     pub memory: usize,
     pub stack: usize,
@@ -46,7 +50,7 @@ fn drain(ctx: &Ctx<'_>) {
 }
 
 /// A script the caller must load (when `src` is set) and hand back to `run`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Script {
     id: i64,
     pub src: Option<String>,
@@ -57,13 +61,13 @@ pub struct Script {
     pub nomodule: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub id: i64,
     pub url: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Report {
     pub unsupported: Vec<String>,
     pub errors: Vec<String>,

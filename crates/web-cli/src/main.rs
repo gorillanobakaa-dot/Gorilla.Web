@@ -18,6 +18,7 @@ const HELP: &str = "gorilla-web: fetch and search for coding agents, and a view 
   gorilla-web more CURSOR      the rest of a long response (no download)
   gorilla-web download URL --output FILE
                                save a file, print its SHA-256 (never overwrites or runs it)
+  gorilla-web sandbox-check    try what the process for page scripts must not be able to do
   gorilla-web --version
 
 Options:
@@ -181,6 +182,7 @@ fn run(command: &Command) -> Result<String, Failure> {
         }
         "" | "help" | "--help" => Ok(HELP.to_string()),
         "version" | "--version" => Ok(format!("gorilla-web {}\n", env!("CARGO_PKG_VERSION"))),
+        "sandbox-check" => sandbox_check(),
         "fetch" if command.words.len() == 1 => first(command, runtime()?.block_on(web_core::fetch(&words, &command.options))?),
         "fetch" => Err(Failure::new(Status::InvalidRequest, "fetch takes exactly one URL")),
         "download" => {
@@ -212,6 +214,24 @@ fn run(command: &Command) -> Result<String, Failure> {
     }
 }
 
+/// Evidence for the reader of what holds on this computer; fails if anything is allowed.
+fn sandbox_check() -> Result<String, Failure> {
+    let unsupported = |why: String| Failure::new(Status::UnsupportedApi, why);
+    let (means, found) = web_core::sandbox_check().map_err(unsupported)?;
+    let checks = [
+        ("read a file", found.read_file),
+        ("write a file", found.write_file),
+        ("open a connection", found.connect),
+        ("start a program", found.start_program),
+    ];
+    let lines: Vec<String> = checks.iter().map(|(what, can)| format!("{what}: {}", if *can { "ALLOWED" } else { "refused" })).collect();
+    let text = format!("script process: {means}\n{}\n", lines.join("\n"));
+    if checks.iter().any(|(_, can)| *can) {
+        return Err(unsupported(text.replace('\n', "; ")));
+    }
+    Ok(format!("OK\n{text}"))
+}
+
 /// Short by construction: an error must not flood the caller's context.
 fn describe(failure: &Failure, json: bool) -> String {
     let mut detail = failure.detail.clone();
@@ -234,6 +254,8 @@ fn describe(failure: &Failure, json: bool) -> String {
 }
 
 fn main() -> ExitCode {
+    // Page scripts run in this same program, started again with fewer rights.
+    web_core::serve_if_script_process();
     // The script engine may use 4 MiB of stack; the main thread on Windows has only 1 MiB.
     let worker = std::thread::Builder::new().stack_size(16 << 20).spawn(command_line);
     worker.ok().and_then(|w| w.join().ok()).unwrap_or(ExitCode::FAILURE)
