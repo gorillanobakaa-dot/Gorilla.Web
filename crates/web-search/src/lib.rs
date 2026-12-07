@@ -33,15 +33,22 @@ pub trait Provider: Send + Sync {
 }
 
 pub const DEFAULT_PROVIDER: &str = "auto";
-/// The order `auto` asks in. Bing is last: its results were weak when tried.
-pub const ENGINES: &[&str] = &["duckduckgo", "brave", "google", "marginalia", "bing"];
-pub const PROVIDERS: &[&str] = &["auto", "duckduckgo", "brave", "google", "marginalia", "bing", "stackoverflow"];
+/// The order `auto` asks in. Bing is last: its results were weak when tried. Google is not here:
+/// it answers with a bot check, so asking it only tells it the query.
+pub const ENGINES: &[&str] = &["duckduckgo", "brave", "seznam", "marginalia", "wikipedia", "bing"];
+/// Engines whose answer is kept whole when it is about the query. From the others, `auto` keeps
+/// only the results that share enough words with it.
+pub const KEPT_WHOLE: &[&str] = &["duckduckgo", "brave"];
+pub const PROVIDERS: &[&str] =
+    &["auto", "duckduckgo", "brave", "seznam", "marginalia", "wikipedia", "bing", "google", "stackoverflow"];
 
 pub fn provider(id: &str) -> Option<Box<dyn Provider>> {
     Some(match id {
         "duckduckgo" => Box::new(DuckDuckGo),
         "brave" => Box::new(Brave),
+        "seznam" => Box::new(Seznam),
         "marginalia" => Box::new(Marginalia),
+        "wikipedia" => Box::new(Wikipedia),
         "stackoverflow" => Box::new(StackOverflow),
         "google" => Box::new(Google),
         "bing" => Box::new(Bing),
@@ -203,6 +210,94 @@ impl Provider for Brave {
             check(&page)?;
             let hits = parse_brave(&page.body, query.limit);
             if hits.is_empty() { empty(&page) } else { Ok(hits) }
+        })
+    }
+}
+
+/// A Czech engine with an index of its own, also for other languages.
+pub struct Seznam;
+
+/// Class names change with every build of the page; the `data-` names are steadier. A normal
+/// result's link has its whole address in `title`, an advertisement's only the site.
+pub fn parse_seznam(html: &str, limit: usize) -> Vec<Hit> {
+    let document = Html::parse_document(html);
+    let links = Selector::parse("h3 a[data-e-a=heading][href]").expect("static selector");
+    dedup(
+        document.select(&links).filter_map(|link| {
+            if !link.value().attr("title")?.contains("://") {
+                return None;
+            }
+            let url = Url::parse(link.value().attr("href")?).ok()?;
+            let card = link.ancestors().filter_map(ElementRef::wrap).find(|e| e.value().attr("data-n-id").is_some());
+            // The description is the first part inside the card with a number of its own.
+            let description = card.and_then(|c| select(c, "[data-n-id]")).and_then(|d| select(d, "span"));
+            hit(text_of(Some(link)), &url, text_of(description))
+        }),
+        limit,
+    )
+}
+
+impl Provider for Seznam {
+    fn id(&self) -> &'static str {
+        "seznam"
+    }
+    fn operator(&self) -> &'static str {
+        "Seznam.cz (search.seznam.cz)"
+    }
+    fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let page = client.get(&with_query("https://search.seznam.cz/", &[("q", &query.words)])).await?;
+            check(&page)?;
+            let hits = parse_seznam(&page.body, query.limit);
+            if hits.is_empty() { empty(&page) } else { Ok(hits) }
+        })
+    }
+}
+
+/// The search of the encyclopedia itself, through its public API.
+pub struct Wikipedia;
+
+/// Romanian when the query shows it, else English.
+pub fn wikipedia_language(words: &str) -> &'static str {
+    let words = words.to_lowercase();
+    let romanian = words.contains(['ă', 'ș', 'ț', 'ş', 'ţ', 'â', 'î'])
+        || words.split_whitespace().any(|w| matches!(w, "pentru" | "unde" | "sunt" | "cand" | "vremea" | "maine" | "reteta"));
+    if romanian { "ro" } else { "en" }
+}
+
+pub fn parse_wikipedia(json: &str, language: &str, limit: usize) -> Option<Vec<Hit>> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let items = value.get("query")?.get("search")?.as_array()?;
+    Some(dedup(
+        items.iter().filter_map(|item| {
+            let title = item["title"].as_str()?;
+            let mut url = Url::parse(&format!("https://{language}.wikipedia.org/wiki/")).ok()?;
+            url.path_segments_mut().ok()?.pop_if_empty().push(&title.replace(' ', "_"));
+            let snippet = Html::parse_fragment(item["snippet"].as_str().unwrap_or_default()).root_element().text().collect::<String>();
+            hit(format!("{title} - Wikipedia"), &url, squeeze(&snippet))
+        }),
+        limit,
+    ))
+}
+
+impl Provider for Wikipedia {
+    fn id(&self) -> &'static str {
+        "wikipedia"
+    }
+    fn operator(&self) -> &'static str {
+        "Wikimedia Foundation (wikipedia.org)"
+    }
+    fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let (language, size) = (wikipedia_language(&query.words), query.limit.to_string());
+            let url = with_query(
+                &format!("https://{language}.wikipedia.org/w/api.php"),
+                &[("action", "query"), ("list", "search"), ("format", "json"), ("srlimit", &size), ("srsearch", &query.words)],
+            );
+            let page = client.get(&url).await?;
+            check(&page)?;
+            parse_wikipedia(&page.body, language, query.limit)
+                .ok_or_else(|| Failure::new(Status::UnsupportedContent, "the provider's JSON has an unexpected shape"))
         })
     }
 }
@@ -435,6 +530,36 @@ mod tests {
         let hits = parse_brave(include_str!("../../../fixtures/brave.html"), 10);
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].site.as_str(), hits[0].title.as_str()), ("docs.example.net", "Cancellation"));
+    }
+
+    #[test]
+    fn seznam_skips_advertisements() {
+        let card = |title: &str, href: &str, text: &str| {
+            format!(
+                r#"<div data-n-id="i1"><h3><a title="Go to: {title}" data-e-a="heading" href="{href}"><span>About <b>{text}</b></span></a></h3>
+                <a data-e-a="reference" href="{href}"><span>site</span></a><div data-n-id="i2"><span>Text of {text}</span><span>more</span></div></div>"#
+            )
+        };
+        let page = card("shop.example", "https://shop.example/buy", "ad") + &card("https://a.example/x", "https://a.example/x", "result");
+        let hits = parse_seznam(&page, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].title.as_str(), hits[0].url.as_str(), hits[0].snippet.as_str()), ("About result", "https://a.example/x", "Text of result"));
+    }
+
+    #[test]
+    fn wikipedia_names_the_article() {
+        let json = r#"{"query":{"search":[{"title":"Who? What","snippet":"a <span class=\"searchmatch\">b</span> &amp; c"}]}}"#;
+        let hits = parse_wikipedia(json, "en", 5).unwrap();
+        assert_eq!((hits[0].url.as_str(), hits[0].snippet.as_str()), ("https://en.wikipedia.org/wiki/Who%3F_What", "a b & c"));
+        assert_eq!(parse_wikipedia("{}", "en", 5), None);
+        assert_eq!((wikipedia_language("rețetă sarmale"), wikipedia_language("health care")), ("ro", "en"));
+    }
+
+    #[test]
+    fn every_listed_engine_exists() {
+        for name in PROVIDERS.iter().filter(|n| **n != DEFAULT_PROVIDER).chain(ENGINES).chain(KEPT_WHOLE) {
+            assert_eq!(provider(name).map(|p| p.id()), Some(*name));
+        }
     }
 
     #[test]

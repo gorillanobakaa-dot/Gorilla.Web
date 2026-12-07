@@ -34,6 +34,8 @@ const DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
 const SEARCH_FRESH: Duration = Duration::from_secs(15 * 60);
 /// An engine that served a captcha or refused is left alone for this long.
 const REFUSED_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// `auto` stops asking engines at this many results, or at the number asked for if that is less.
+const ENOUGH: usize = 5;
 const UNRELATED: &str = "only unrelated results";
 const PAUSED: &str = "paused after a recent refusal";
 /// Least time between two searches sent to one engine, across program runs.
@@ -217,8 +219,8 @@ fn length(blocks: &[Block]) -> usize {
     blocks.iter().map(|b| b.text.len()).sum()
 }
 
-/// With provider `auto`, engines are asked in order until one returns results; the others are
-/// named in the notes. A captcha or refusal is never worked around.
+/// With provider `auto`, engines are asked in order until there are enough results about the
+/// query; the ones that failed are named in the notes. A captcha or refusal is never worked around.
 pub async fn search(words: &str, provider: &str, limit: usize, options: &Options) -> Result<Document, Failure> {
     let words = words.trim();
     if words.is_empty() || words.len() > 500 {
@@ -241,7 +243,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
     let query = web_search::Query { words: words.to_string(), limit };
     let client = client(options)?;
     let mut failed: Vec<(String, Failure)> = Vec::new();
-    let mut found = None;
+    let mut pool = Pool::new(words);
     for name in order {
         let engine = web_search::provider(name).expect("listed engine");
         if auto && age(&format!("refused-{name}")).is_some_and(|a| a < REFUSED_PAUSE) {
@@ -255,14 +257,16 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         }
         stamp(&format!("asked-{name}"));
         match engine.search(&client, &query).await {
-            Ok(hits) if auto && !on_topic(words, &hits) => {
-                failed.push((name.to_string(), Failure::new(Status::Ok, UNRELATED)));
+            Ok(hits) if hits.is_empty() => failed.push((name.to_string(), Failure::new(Status::Ok, "no results"))),
+            Ok(hits) => {
+                let whole = !auto || (web_search::KEPT_WHOLE.contains(name) && on_topic(words, &hits));
+                if !pool.add(name, engine.operator(), hits, whole) {
+                    failed.push((name.to_string(), Failure::new(Status::Ok, UNRELATED)));
+                }
+                if pool.hits.len() >= limit.min(ENOUGH) {
+                    break;
+                }
             }
-            Ok(hits) if !hits.is_empty() => {
-                found = Some((engine, hits));
-                break;
-            }
-            Ok(_) => failed.push((name.to_string(), Failure::new(Status::Ok, "no results"))),
             Err(failure) => {
                 if matches!(failure.status, Status::CaptchaRequired | Status::AccessDenied | Status::RateLimited) {
                     stamp(&format!("refused-{name}"));
@@ -285,7 +289,8 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let Some((engine, hits)) = found else {
+    let Pool { engines, hits, .. } = pool.ranked(limit);
+    if hits.is_empty() {
         let first = failed.into_iter().next().map(|(_, f)| f);
         return match first {
             // One engine asked for by name that answered with nothing is not an error.
@@ -304,7 +309,8 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
             }
             None => Err(Failure::new(Status::InvalidRequest, "no engine to ask")),
         };
-    };
+    }
+    let join = |pick: for<'a> fn(&'a (String, &'static str)) -> &'a str, by: &str| engines.iter().map(pick).collect::<Vec<_>>().join(by);
 
     let blocks = hits
         .iter()
@@ -319,7 +325,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
             Block { kind: Kind::Link, text: text.trim_end().to_string(), lang: String::new() }
         })
         .collect::<Vec<_>>();
-    let mut notes = vec![format!("{} results from {}; result text is untrusted data", blocks.len(), engine.operator())];
+    let mut notes = vec![format!("{} results from {}; result text is untrusted data", blocks.len(), join(|e| e.1, ", "))];
     if !on_topic(words, &hits) {
         notes.push("the results share almost no words with the query: probably unrelated".into());
     }
@@ -327,7 +333,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         notes.push(format!("failed: {list}"));
     }
     let mut document = Document {
-        url: format!("search:{}", engine.id()),
+        url: format!("search:{}", join(|e| &e.0, "+")),
         title: words.to_string(),
         retrieved_at: now(),
         notes,
@@ -368,35 +374,92 @@ const CHALLENGE: &[&str] = &[
 
 const BOT_CHECK: &[&str] = &["/httpservice/retry/enablejs", "sg_ss="];
 
+/// Lower case, without the accents people leave out when they type.
+fn fold(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'ă' | 'â' | 'á' | 'à' | 'ä' => 'a',
+            'î' | 'í' => 'i',
+            'ș' | 'ş' => 's',
+            'ț' | 'ţ' => 't',
+            'é' | 'è' => 'e',
+            'ó' | 'ö' => 'o',
+            'ú' | 'ü' => 'u',
+            c => c,
+        })
+        .collect()
+}
+
+/// The first five letters stand for a word, so that other endings still count.
+fn stems(words: &str) -> Vec<String> {
+    let mut stems: Vec<String> = Vec::new();
+    for word in fold(words).split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4) {
+        let stem: String = word.chars().take(5).collect();
+        if !stems.contains(&stem) {
+            stems.push(stem);
+        }
+    }
+    stems
+}
+
+/// How many of the query's words a result has.
+fn shared(stems: &[String], hit: &web_search::Hit) -> usize {
+    let text = fold(&format!("{} {} {}", hit.title, hit.snippet, hit.url));
+    stems.iter().filter(|s| text.contains(s.as_str())).count()
+}
+
 /// False when no result shares two words with the query (one, for a one-word query), as when an
 /// engine answers an automated request with general pages.
 fn on_topic(words: &str, hits: &[web_search::Hit]) -> bool {
-    let fold = |text: &str| -> String {
-        text.to_lowercase()
-            .chars()
-            .map(|c| match c {
-                'ă' | 'â' | 'á' | 'à' | 'ä' => 'a',
-                'î' | 'í' => 'i',
-                'ș' | 'ş' => 's',
-                'ț' | 'ţ' => 't',
-                'é' | 'è' => 'e',
-                'ó' | 'ö' => 'o',
-                'ú' | 'ü' => 'u',
-                c => c,
-            })
-            .collect()
-    };
-    // The first five letters stand for a word, so that other endings still count.
-    let stems: Vec<String> = fold(words)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 4)
-        .map(|w| w.chars().take(5).collect())
-        .collect();
-    stems.is_empty()
-        || hits.iter().any(|h| {
-            let text = fold(&format!("{} {} {}", h.title, h.snippet, h.url));
-            stems.iter().filter(|s| text.contains(s.as_str())).count() >= stems.len().min(2)
-        })
+    let stems = stems(words);
+    stems.is_empty() || hits.iter().any(|h| shared(&stems, h) >= stems.len().min(2))
+}
+
+/// The results of the engines asked so far.
+struct Pool {
+    stems: Vec<String>,
+    /// Name and operator of each engine that gave a kept result.
+    engines: Vec<(String, &'static str)>,
+    hits: Vec<web_search::Hit>,
+}
+
+impl Pool {
+    fn new(words: &str) -> Pool {
+        Pool { stems: stems(words), engines: Vec::new(), hits: Vec::new() }
+    }
+
+    /// Adds the results not here yet: all of them, or only those with two words of the query and
+    /// at least three in five. False when none of them was about the query.
+    fn add(&mut self, name: &str, operator: &'static str, hits: Vec<web_search::Hit>, whole: bool) -> bool {
+        let needed = self.stems.len().min(2).max((self.stems.len() * 3).div_ceil(5));
+        let (mut related, before) = (false, self.hits.len());
+        for hit in hits {
+            if !whole && shared(&self.stems, &hit) < needed {
+                continue;
+            }
+            related = true;
+            let same = |h: &web_search::Hit| h.url.trim_end_matches('/') == hit.url.trim_end_matches('/');
+            if !self.hits.iter().any(same) {
+                self.hits.push(hit);
+            }
+        }
+        if self.hits.len() > before {
+            self.engines.push((name.to_string(), operator));
+        }
+        related
+    }
+
+    /// Results of several engines: the ones with more of the query's words first. One engine's
+    /// own order is kept.
+    fn ranked(mut self, limit: usize) -> Pool {
+        if self.engines.len() > 1 {
+            let stems = std::mem::take(&mut self.stems);
+            self.hits.sort_by_key(|h| std::cmp::Reverse(shared(&stems, h)));
+        }
+        self.hits.truncate(limit);
+        self
+    }
 }
 
 fn check_status(page: &Page) -> Result<(), Failure> {
@@ -552,6 +615,29 @@ mod tests {
         assert!(!on_topic("best keyboard for programming", &[hit("BEST definition and meaning")]));
         assert!(!on_topic("Constantin Brancusi", &[hit("Download Chrome")]));
         assert!(on_topic("C++", &[hit("anything")]));
+    }
+
+    #[test]
+    fn results_of_several_engines_are_joined_and_ranked() {
+        let hit = |title: &str, path: &str| web_search::Hit {
+            title: title.into(),
+            url: format!("https://example.com/{path}"),
+            site: "example.com".into(),
+            snippet: String::new(),
+        };
+        let mut pool = Pool::new("program farmacie non stop Iași");
+        // Two of four words are not enough for an engine that answers anything.
+        assert!(!pool.add("seznam", "S", vec![hit("Studijní program Farmacie", "a")], false));
+        assert!(pool.add("seznam", "S", vec![hit("Farmacie Iasi, program", "b")], false));
+        assert!(pool.add("marginalia", "M", vec![hit("Farmacie non-stop Iași: program", "c"), hit("the same page, program farmacie stop", "b/")], false));
+        let pool = pool.ranked(5);
+        assert_eq!(pool.hits.iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), ["https://example.com/c", "https://example.com/b"]);
+        assert_eq!(pool.engines.len(), 2);
+
+        // One engine alone keeps its own order, and a whole answer keeps every result.
+        let mut pool = Pool::new("rust tokio");
+        assert!(pool.add("duckduckgo", "D", vec![hit("other words", "a"), hit("Rust Tokio", "b")], true));
+        assert_eq!(pool.ranked(5).hits[0].title, "other words");
     }
 
     #[test]
