@@ -33,6 +33,7 @@ const HELP: &[Words] = &[
     ("- d5: salvează linkul [5] ca fișier în Descărcări", "- d5: save link [5] as a file in Downloads"),
     ("- /cuvânt: caută în pagină; / singur merge la următorul", "- /word: find in the page; / alone goes to the next one"),
     ("- ?cuvinte: caută pe web chiar dacă arată ca o adresă", "- ?words: search the web even if it looks like an address"),
+    ("- b: deschide pagina sau căutarea în browserul tău obișnuit", "- b: open the page or the search in your usual browser"),
     ("- q: ieșire (sau Ctrl+C)", "- q: leave (or Ctrl+C)"),
     ("# Taste", "# Keys"),
     ("- săgeți sus și jos, Page Up, Page Down, spațiu: derulează", "- arrows up and down, Page Up, Page Down, space: scroll"),
@@ -51,6 +52,8 @@ enum Action {
     Search(String),
     Download(String),
     Find(String),
+    /// The page or search that is shown, in the person's own browser.
+    Outside,
     Help,
     Quit,
     /// Nothing to do, and why.
@@ -232,6 +235,8 @@ fn understand(line: &str, links: &[String], say: &dyn Fn(Words) -> &'static str)
     let missing = || Action::Tell(say(("Pagina nu are un link cu numărul acesta.", "The page has no link with that number.")).to_string());
     if line == "q" {
         Action::Quit
+    } else if line == "b" {
+        Action::Outside
     } else if line.is_empty() || line == "?" {
         Action::Help
     } else if let Some(words) = line.strip_prefix('?') {
@@ -280,6 +285,33 @@ fn free_path(folder: &Path, name: &str) -> PathBuf {
 fn downloads() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     home.map(|h| h.join("Downloads")).filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// What `b` opens: the page shown, or its search at DuckDuckGo, where a person can answer a captcha.
+fn outside_address(page: &Page) -> Option<String> {
+    match &page.again {
+        Some(Action::Search(words)) => {
+            let encoded: String = words
+                .bytes()
+                .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+                .collect();
+            Some(format!("https://duckduckgo.com/?q={encoded}"))
+        }
+        _ => Some(page.address.clone()).filter(|a| a.starts_with("https://") || a.starts_with("http://")),
+    }
+}
+
+/// No shell is involved: the address is one argument, and only ever a web address.
+fn open_outside(address: &str) -> io::Result<()> {
+    let (program, first) = if cfg!(windows) {
+        ("rundll32", Some("url.dll,FileProtocolHandler"))
+    } else if cfg!(target_os = "macos") {
+        ("open", None)
+    } else {
+        ("xdg-open", None)
+    };
+    let quiet = std::process::Stdio::null;
+    std::process::Command::new(program).args(first).arg(address).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn().map(drop)
 }
 
 enum Done {
@@ -345,7 +377,7 @@ impl View {
             romanian,
             provider: provider.to_string(),
             limit,
-            options: Options { links: true, ..options.clone() },
+            options: Options { links: true, person: true, ..options.clone() },
             page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), top: 0, again: None },
             back: Vec::new(),
             forward: Vec::new(),
@@ -457,6 +489,15 @@ impl View {
             }
             Action::Tell(text) => self.message = text,
             Action::Find(words) => self.find_next(words),
+            Action::Outside => {
+                let opened = outside_address(&self.page).is_some_and(|a| open_outside(&a).is_ok());
+                let words = if opened {
+                    ("Deschis în browserul tău.", "Opened in your browser.")
+                } else {
+                    ("Nu este nimic de deschis în alt browser.", "There is nothing to open in another browser.")
+                };
+                self.message = self.say(words).into();
+            }
             action => {
                 let (send, receive) = channel();
                 let (job, provider, limit, options) = (action.clone(), self.provider.clone(), self.limit, self.options.clone());
@@ -656,8 +697,7 @@ impl Drop for Screen {
 }
 
 fn romanian() -> bool {
-    let language = std::env::var("GORILLA_WEB_LANG").ok().filter(|l| !l.is_empty()).or_else(sys_locale::get_locale);
-    language.is_some_and(|l| l.to_lowercase().starts_with("ro"))
+    std::env::var("GORILLA_WEB_LANG").is_ok_and(|l| l.to_lowercase().starts_with("ro"))
 }
 
 /// Runs until the person leaves. `line` is what they would have typed first; it may be empty.
@@ -775,6 +815,7 @@ mod tests {
         assert_eq!(ask("/word"), Action::Find("word".into()));
         assert_eq!(ask("d"), Action::Search("d".into()));
         assert_eq!(ask("q"), Action::Quit);
+        assert_eq!(ask("b"), Action::Outside);
     }
 
     #[test]
@@ -830,6 +871,15 @@ mod tests {
         assert!(!press(&mut v, KeyCode::Enter));
         assert!(!view().key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
         assert!(view().key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL | KeyModifiers::ALT)));
+    }
+
+    #[test]
+    fn only_web_addresses_go_to_another_browser() {
+        let with = |address: &str, again| outside_address(&Page { address: address.into(), again, ..long_page("a") });
+        assert_eq!(with("https://a.example/x", None).as_deref(), Some("https://a.example/x"));
+        assert_eq!(with("file:///c:/x.exe", None), None);
+        assert_eq!(with("", None), None);
+        assert_eq!(with("search:naver", Some(Action::Search("a&b ș".into()))).as_deref(), Some("https://duckduckgo.com/?q=a%26b%20%C8%99"));
     }
 
     #[test]
