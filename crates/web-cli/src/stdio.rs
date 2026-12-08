@@ -313,6 +313,9 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn stdio_validates_errors_and_keeps_running() {
@@ -340,6 +343,7 @@ mod tests {
 
     #[test]
     fn stdio_fetch_and_more_respect_budget_and_cursor() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -384,6 +388,7 @@ mod tests {
 
     #[test]
     fn stdio_fetch_with_objective_ranks_and_preserves_versions() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -428,6 +433,7 @@ mod tests {
 
     #[test]
     fn stdio_sqlite_cache_304_stale_and_local_search() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
