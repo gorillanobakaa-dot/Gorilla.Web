@@ -60,6 +60,8 @@ pub struct Header {
     pub retrieved_at: String,
     /// Short facts the agent needs, such as how many links were left out.
     pub notes: Vec<String>,
+    /// True when the document is a stale cached copy (emits `STALE`).
+    pub stale: bool,
 }
 
 #[derive(Serialize)]
@@ -85,7 +87,13 @@ fn render_block(block: &Block) -> String {
 }
 
 fn render(header: &Header, blocks: &[Block], next: Option<&str>, json: bool) -> (String, usize) {
-    let status = if next.is_some() { Status::Partial } else { Status::Ok };
+    let status = if header.stale {
+        Status::Stale
+    } else if next.is_some() {
+        Status::Partial
+    } else {
+        Status::Ok
+    };
     let build = |tokens: usize| -> String {
         if json {
             serde_json::to_string(&Json {
@@ -226,7 +234,7 @@ mod tests {
     use super::*;
 
     fn header() -> Header {
-        Header { url: "https://example.com/".into(), title: "T \"q\"".into(), retrieved_at: "2026-01-01T00:00:00Z".into(), notes: vec![] }
+        Header { url: "https://example.com/".into(), title: "T \"q\"".into(), retrieved_at: "2026-01-01T00:00:00Z".into(), notes: vec![], stale: false }
     }
 
     fn blocks() -> Vec<Block> {
