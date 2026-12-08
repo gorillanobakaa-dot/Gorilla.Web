@@ -68,6 +68,14 @@ struct Request {
     #[serde(default)]
     offline: Option<bool>,
     #[serde(default)]
+    cookies: Option<bool>,
+    #[serde(default)]
+    allow_post: Option<bool>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    fields: Option<Vec<(String, String)>>,
+    #[serde(default)]
     site: Option<String>,
 }
 
@@ -159,6 +167,8 @@ fn build_command(req: &Request, max_tokens: usize) -> Result<Command, Failure> {
             js,
             objective: req.objective.clone(),
             offline: req.offline.unwrap_or(false),
+            cookies: req.cookies.unwrap_or(false),
+            allow_post: req.allow_post.unwrap_or(false),
             limits: NetLimits { timeout_seconds, max_bytes: req.max_bytes },
             ..Options::default()
         },
@@ -170,7 +180,7 @@ fn dispatch(req: &Request, runtime: &tokio::runtime::Runtime) -> Result<String, 
         "ping" | "capabilities" => Ok(serde_json::json!({
             "status": "OK",
             "version": env!("CARGO_PKG_VERSION"),
-            "ops": ["ping", "capabilities", "fetch", "search", "more", "download", "cache_stats", "cache_clear"],
+            "ops": ["ping", "capabilities", "fetch", "search", "more", "download", "submit_form", "cache_stats", "cache_clear", "cookies_stats", "cookies_clear"],
             "providers": PROVIDERS,
             "tokenizer": "estimate-v1",
         })
@@ -256,6 +266,39 @@ fn dispatch(req: &Request, runtime: &tokio::runtime::Runtime) -> Result<String, 
                 "site": req.site,
             })
             .to_string())
+        }
+        "cookies_stats" => {
+            let st = web_core::cookie_stats()?;
+            Ok(serde_json::json!({
+                "status": "OK",
+                "path": st.path,
+                "cookies": st.cookies,
+                "domains": st.domains,
+            })
+            .to_string())
+        }
+        "cookies_clear" => {
+            let removed = web_core::cookie_clear(req.site.as_deref())?;
+            Ok(serde_json::json!({
+                "status": "OK",
+                "removed": removed,
+                "site": req.site,
+            })
+            .to_string())
+        }
+        "submit_form" => {
+            let max_tokens = resolve_tokens(req, id_token_cost(req.id.as_ref()))?;
+            let command = build_command(req, max_tokens)?;
+            let url = req
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| Failure::new(Status::InvalidRequest, "submit_form requires non-empty url"))?;
+            let method = req.method.as_deref().unwrap_or("GET");
+            let fields = req.fields.clone().unwrap_or_default();
+            let doc = runtime.block_on(web_core::submit_form(url, method, &fields, &command.options))?;
+            first(&command, doc)
         }
         other => Err(Failure::new(Status::InvalidRequest, format!("unknown op {other:?}"))),
     }

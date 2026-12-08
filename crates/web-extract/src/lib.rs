@@ -28,11 +28,36 @@ pub struct Block {
     pub lang: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormField {
+    pub name: String,
+    /// `text`, `search`, `password`, `hidden`, `textarea`, `select`, `checkbox`, `radio`, `submit`, etc.
+    pub kind: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form {
+    /// 1-based index on the page.
+    pub id: usize,
+    pub action: String,
+    /// `"GET"` or `"POST"`.
+    pub method: String,
+    pub fields: Vec<FormField>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Extracted {
     pub title: String,
     pub blocks: Vec<Block>,
     pub links: Vec<Block>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<Form>,
     /// Subtrees dropped as furniture or hidden content.
     pub removed: usize,
     /// True when only the page's main region was read.
@@ -209,8 +234,14 @@ impl Walker {
                 }
             }
             "br" => self.inline.push('\n'),
+            "form" => {
+                self.collect_form(element);
+                self.flush();
+                self.children(element);
+                self.flush();
+            }
             "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "aside" | "figure"
-            | "figcaption" | "details" | "summary" | "dl" | "dt" | "dd" | "form" | "fieldset" | "hr" | "address" => {
+            | "figcaption" | "details" | "summary" | "dl" | "dt" | "dd" | "fieldset" | "hr" | "address" => {
                 self.flush();
                 self.children(element);
                 self.flush();
@@ -301,6 +332,96 @@ impl Walker {
         let number = self.out.links.len() + 1;
         self.out.links.push(Block { kind: Kind::Link, text: format!("[{number}{suffix}"), lang: String::new() });
         Some(number)
+    }
+
+    fn collect_form(&mut self, form: ElementRef) {
+        if self.out.forms.len() >= 20 {
+            return;
+        }
+        let val = form.value();
+        let action_raw = val.attr("action").map(str::trim).unwrap_or("");
+        let action_url = if action_raw.is_empty() {
+            Some(self.base.clone())
+        } else {
+            self.base.join(action_raw).ok()
+        };
+        let Some(action_url) = action_url.filter(|u| matches!(u.scheme(), "http" | "https")) else {
+            return;
+        };
+        let method = match val.attr("method").map(|m| m.trim().to_ascii_uppercase()).as_deref() {
+            Some("POST") => "POST".to_string(),
+            _ => "GET".to_string(),
+        };
+        let selector = Selector::parse("input, textarea, select, button").expect("static selector");
+        let opt_sel = Selector::parse("option").expect("static selector");
+        let mut fields = Vec::new();
+        for el in form.select(&selector) {
+            if fields.len() >= 50 {
+                break;
+            }
+            let v = el.value();
+            if v.attr("disabled").is_some() {
+                continue;
+            }
+            let tag = v.name();
+            let name = v.attr("name").map(str::trim).unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let label = v
+                .attr("placeholder")
+                .or_else(|| v.attr("aria-label"))
+                .map(squeeze)
+                .unwrap_or_default();
+            match tag {
+                "input" => {
+                    let kind = v.attr("type").map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).unwrap_or_else(|| "text".into());
+                    if matches!(kind.as_str(), "button" | "reset" | "file" | "image") {
+                        continue;
+                    }
+                    let value = if matches!(kind.as_str(), "checkbox" | "radio") {
+                        if v.attr("checked").is_some() {
+                            v.attr("value").unwrap_or("on").to_string()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        v.attr("value").unwrap_or("").to_string()
+                    };
+                    fields.push(FormField { name, kind, value, label, options: Vec::new() });
+                }
+                "textarea" => {
+                    let value = el.text().collect::<String>();
+                    fields.push(FormField { name, kind: "textarea".into(), value, label, options: Vec::new() });
+                }
+                "select" => {
+                    let mut options = Vec::new();
+                    let mut selected = String::new();
+                    for opt in el.select(&opt_sel) {
+                        let ov = opt.value().attr("value").map(str::to_string).unwrap_or_else(|| squeeze(&opt.text().collect::<String>()));
+                        if opt.value().attr("selected").is_some() || selected.is_empty() {
+                            selected = ov.clone();
+                        }
+                        if !options.contains(&ov) {
+                            options.push(ov);
+                        }
+                    }
+                    fields.push(FormField { name, kind: "select".into(), value: selected, label, options });
+                }
+                "button" => {
+                    let btype = v.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_else(|| "submit".into());
+                    if btype == "submit" {
+                        let value = v.attr("value").unwrap_or("").to_string();
+                        fields.push(FormField { name, kind: "submit".into(), value, label, options: Vec::new() });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !fields.is_empty() {
+            let id = self.out.forms.len() + 1;
+            self.out.forms.push(Form { id, action: action_url.to_string(), method, fields });
+        }
     }
 
     fn list(&mut self, list: ElementRef, depth: usize, lines: &mut Vec<String>) {
@@ -504,5 +625,31 @@ mod tests {
         let page = run("<body><div><div><p>alpha <b>beta</b></p></div>tail</div></body>");
         let texts: Vec<_> = page.blocks.iter().map(|b| b.text.as_str()).collect();
         assert_eq!(texts, ["alpha beta", "tail"]);
+    }
+
+    #[test]
+    fn forms_and_fields_are_extracted() {
+        let html = r#"<body>
+            <form action="/search" method="get">
+                <input type="search" name="q" placeholder="Search docs">
+                <input type="hidden" name="lang" value="en">
+            </form>
+            <form action="https://example.com/login" method="POST">
+                <input type="text" name="user" value="alice">
+                <input type="password" name="pass">
+                <select name="role"><option value="reader">Reader</option><option value="editor" selected>Editor</option></select>
+            </form>
+        </body>"#;
+        let page = run(html);
+        assert_eq!(page.forms.len(), 2);
+        assert_eq!(page.forms[0].method, "GET");
+        assert_eq!(page.forms[0].action, "https://example.com/search");
+        assert_eq!(page.forms[0].fields.len(), 2);
+        assert_eq!(page.forms[0].fields[0].name, "q");
+        assert_eq!(page.forms[0].fields[0].label, "Search docs");
+        assert_eq!(page.forms[1].method, "POST");
+        assert_eq!(page.forms[1].fields[2].kind, "select");
+        assert_eq!(page.forms[1].fields[2].value, "editor");
+        assert_eq!(page.forms[1].fields[2].options, ["reader", "editor"]);
     }
 }

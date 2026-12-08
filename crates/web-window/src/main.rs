@@ -91,6 +91,8 @@ struct App {
     /// `--smoke`: leave once the first page is there, and say what it was.
     smoke: bool,
     frames: u64,
+    /// Editable field values parallel to `shown.page.forms`.
+    form_values: Vec<Vec<String>>,
 }
 
 impl App {
@@ -98,7 +100,7 @@ impl App {
         let mut app = App {
             romanian,
             options: Options { links: true, mark_links: true, person: true, ..Options::default() },
-            shown: Shown { page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), top: 0, again: None }, serial: 0 },
+            shown: Shown { page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), top: 0, again: None }, serial: 0 },
             back: Vec::new(),
             forward: Vec::new(),
             pages: 0,
@@ -109,9 +111,10 @@ impl App {
             focus_bar: true,
             smoke,
             frames: 0,
+            form_values: Vec::new(),
         };
         let blocks = HELP.iter().map(|(words, _)| block(Kind::Text, app.say(*words))).collect();
-        app.shown.page = Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), top: 0, again: None };
+        app.shown.page = Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: None };
         app
     }
 
@@ -151,12 +154,23 @@ impl App {
         };
     }
 
+    fn sync_forms(&mut self) {
+        self.form_values = self
+            .shown
+            .page
+            .forms
+            .iter()
+            .map(|f| f.fields.iter().map(|fld| fld.value.clone()).collect())
+            .collect();
+    }
+
     fn show_page(&mut self, page: Page) {
         self.pages += 1;
         let before = std::mem::replace(&mut self.shown, Shown { page, serial: self.pages });
         self.back.push(before);
         self.forward.clear();
         self.set_bar();
+        self.sync_forms();
     }
 
     fn travel(&mut self, back: bool) {
@@ -164,6 +178,7 @@ impl App {
         if let Some(page) = from.pop() {
             to.push(std::mem::replace(&mut self.shown, page));
             self.set_bar();
+            self.sync_forms();
         }
     }
 
@@ -233,6 +248,25 @@ impl App {
             } else if ui.button(self.say(("Stop", "Stop"))).clicked() {
                 self.loading = None;
                 self.message = self.say(("Oprit.", "Stopped.")).into();
+            }
+            let cookie_label = if self.options.cookies {
+                self.say(("Cookie: DA", "Cookies: ON"))
+            } else {
+                self.say(("Cookie: NU", "Cookies: OFF"))
+            };
+            if ui.button(cookie_label).clicked() {
+                self.options.cookies = !self.options.cookies;
+                self.message = if self.options.cookies {
+                    self.say(("Cookie-uri locale pornite (doar pe acest calculator).", "Local cookies enabled (this computer only).")).into()
+                } else {
+                    self.say(("Cookie-uri locale oprite.", "Local cookies disabled.")).into()
+                };
+            }
+            if ui.button(self.say(("Șterge cookie", "Clear cookies"))).clicked() {
+                self.message = match web_core::cookie_clear(None) {
+                    Ok(n) => format!("{} {n}", self.say(("Cookie-uri șterse:", "Cookies erased:"))),
+                    Err(e) => e.detail,
+                };
             }
             let hint = self.say(("Adresă sau cuvinte de căutat", "Address or words to search"));
             let field = ui.add(egui::TextEdit::singleline(&mut self.input).hint_text(hint).desired_width(f32::INFINITY));
@@ -357,7 +391,7 @@ impl App {
         let before = std::mem::take(&mut self.hovered);
         let mut chosen = None;
         // The page is taken out while it is drawn, so that drawing can change the rest.
-        let empty = Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), top: 0, again: None };
+        let empty = Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), top: 0, again: None };
         let page = std::mem::replace(&mut self.shown.page, empty);
         let serial = self.shown.serial;
         egui::CentralPanel::default_margins().show(ui, |ui| {
@@ -372,6 +406,73 @@ impl App {
                 let mut result = 0;
                 for b in &page.blocks {
                     self.one_block(ui, b, &page, &mut result, &mut chosen);
+                }
+                if !page.forms.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(self.say(("Formulare", "Forms"))).size(17.0).strong());
+                    for (fi, form) in page.forms.iter().enumerate() {
+                        if fi >= self.form_values.len() {
+                            break;
+                        }
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.label(RichText::new(format!("[{}] {} {}", form.id, form.method, clean(&form.action))).weak().small());
+                            let mut submit = false;
+                            for (i, field) in form.fields.iter().enumerate() {
+                                if field.kind == "hidden" || field.kind == "submit" || i >= self.form_values[fi].len() {
+                                    continue;
+                                }
+                                let label = if field.label.is_empty() { &field.name } else { &field.label };
+                                ui.horizontal(|ui| {
+                                    ui.label(clean(label));
+                                    if field.kind == "checkbox" {
+                                        let mut checked = !self.form_values[fi][i].is_empty();
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            self.form_values[fi][i] = if checked { "on".into() } else { String::new() };
+                                        }
+                                    } else if field.kind == "select" && !field.options.is_empty() {
+                                        egui::ComboBox::from_id_salt((serial, fi, i))
+                                            .selected_text(clean(&self.form_values[fi][i]))
+                                            .show_ui(ui, |ui| {
+                                                for opt in &field.options {
+                                                    ui.selectable_value(&mut self.form_values[fi][i], opt.clone(), clean(opt));
+                                                }
+                                            });
+                                    } else {
+                                        let edit = egui::TextEdit::singleline(&mut self.form_values[fi][i])
+                                            .password(field.kind == "password");
+                                        let resp = ui.add(edit);
+                                        if resp.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter)) {
+                                            submit = true;
+                                        }
+                                    }
+                                });
+                            }
+                            if ui.button(self.say(("Trimite", "Submit"))).clicked() {
+                                submit = true;
+                            }
+                            if submit {
+                                let pairs: Vec<(String, String)> = form
+                                    .fields
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, f)| {
+                                        let val = self.form_values[fi].get(i).cloned().unwrap_or_else(|| f.value.clone());
+                                        if f.kind == "checkbox" && val.is_empty() {
+                                            None
+                                        } else {
+                                            Some((f.name.clone(), val))
+                                        }
+                                    })
+                                    .collect();
+                                chosen = Some(Action::SubmitForm {
+                                    action: form.action.clone(),
+                                    method: form.method.clone(),
+                                    fields: pairs,
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
                 }
             });
         });
@@ -512,7 +613,7 @@ mod tests {
             block(Kind::Quote, "> quote"),
             block(Kind::Link, "1. Result [a.example]\nhttps://a.example/\ntext"),
         ];
-        app.show_page(Page { title: "T".into(), address: "https://a.example/".into(), blocks, links: vec!["https://a.example/".into()], top: 0, again: None });
+        app.show_page(Page { title: "T".into(), address: "https://a.example/".into(), blocks, links: vec!["https://a.example/".into()], forms: Vec::new(), top: 0, again: None });
         for size in [[900.0, 700.0], [40.0, 20.0]] {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())), ..Default::default() };
             for _ in 0..3 {

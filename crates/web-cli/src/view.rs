@@ -10,7 +10,7 @@ use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetFor
 use crossterm::terminal::{self, ClearType};
 use crossterm::{cursor, execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use web_core::{Block, Kind, Options};
+use web_core::{Block, Form, Kind, Options};
 use web_policy::{Failure, Status};
 use web_view::{
     block, clean, failure_page, looks_like_address, open_outside, outside_address, page, romanian, Action, Done, Page, Words,
@@ -33,6 +33,8 @@ const HELP: &[Words] = &[
     ("- /cuvânt: caută în pagină; / singur merge la următorul", "- /word: find in the page; / alone goes to the next one"),
     ("- ?cuvinte: caută pe web chiar dacă arată ca o adresă", "- ?words: search the web even if it looks like an address"),
     ("- b: deschide pagina sau căutarea în browserul tău obișnuit", "- b: open the page or the search in your usual browser"),
+    ("- f1 cheie=valoare: trimite formularul 1 (de ex. f1 q=rust)", "- f1 key=value: submit form 1 (for example f1 q=rust)"),
+    ("- cookies: pornește/oprește cookie-urile locale (oprite implicit); cookies clear: le șterge", "- cookies: toggle local cookies (off by default); cookies clear: erase them"),
     ("- q: ieșire (sau Ctrl+C)", "- q: leave (or Ctrl+C)"),
     ("# Taste", "# Keys"),
     ("- săgeți sus și jos, Page Up, Page Down, spațiu: derulează", "- arrows up and down, Page Up, Page Down, space: scroll"),
@@ -141,8 +143,40 @@ fn lay_out(blocks: &[Block], width: usize) -> Vec<Line> {
     out
 }
 
+/// Parses `f1 key=value ...` against `forms`.
+fn parse_form_command(line: &str, forms: &[Form], say: &dyn Fn(Words) -> &'static str) -> Option<Action> {
+    let rest = line.strip_prefix('f')?;
+    let mut parts = rest.split_whitespace();
+    let num_str = parts.next()?;
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: usize = num_str.parse::<usize>().ok()?.checked_sub(1)?;
+    let Some(form) = forms.get(idx) else {
+        return Some(Action::Tell(
+            say(("Pagina nu are un formular cu numărul acesta.", "The page has no form with that number.")).to_string(),
+        ));
+    };
+    let mut fields: Vec<(String, String)> = form
+        .fields
+        .iter()
+        .filter(|f| f.kind != "submit" || !f.value.is_empty())
+        .map(|f| (f.name.clone(), f.value.clone()))
+        .collect();
+    for pair in parts {
+        if let Some((k, v)) = pair.split_once('=') {
+            if let Some(existing) = fields.iter_mut().find(|(name, _)| name == k) {
+                existing.1 = v.to_string();
+            } else {
+                fields.push((k.to_string(), v.to_string()));
+            }
+        }
+    }
+    Some(Action::SubmitForm { action: form.action.clone(), method: form.method.clone(), fields })
+}
+
 /// What a typed line asks for.
-fn understand(line: &str, links: &[String], say: &dyn Fn(Words) -> &'static str) -> Action {
+fn understand(line: &str, links: &[String], forms: &[Form], say: &dyn Fn(Words) -> &'static str) -> Action {
     let line = line.trim();
     let link = |digits: &str| digits.parse::<usize>().ok().and_then(|n| links.get(n.checked_sub(1)?)).cloned();
     let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
@@ -157,6 +191,8 @@ fn understand(line: &str, links: &[String], say: &dyn Fn(Words) -> &'static str)
         Action::Search(words.trim().to_string())
     } else if let Some(words) = line.strip_prefix('/') {
         Action::Find(words.trim().to_string())
+    } else if let Some(form_action) = parse_form_command(line, forms, say) {
+        form_action
     } else if number(line) {
         link(line).map(Action::Fetch).unwrap_or_else(missing)
     } else if let Some(digits) = line.strip_prefix('d').filter(|d| number(d)) {
@@ -191,7 +227,7 @@ impl View {
             provider: provider.to_string(),
             limit,
             options: Options { links: true, person: true, ..options.clone() },
-            page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), top: 0, again: None },
+            page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), top: 0, again: None },
             back: Vec::new(),
             forward: Vec::new(),
             lines: Vec::new(),
@@ -228,7 +264,7 @@ impl View {
                 }
                 all
             });
-        Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), top: 0, again: None }
+        Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: None }
     }
 
     /// Lines of the page that are on the screen: one is the title, two are below.
@@ -237,7 +273,23 @@ impl View {
     }
 
     fn lay_out(&mut self) {
-        self.lines = lay_out(&self.page.blocks, self.size.0.saturating_sub(1).min(WIDEST));
+        let mut blocks = self.page.blocks.clone();
+        if !self.page.forms.is_empty() {
+            blocks.push(block(Kind::Heading, self.say(("## Formulare", "## Forms"))));
+            for form in &self.page.forms {
+                let names: Vec<String> = form
+                    .fields
+                    .iter()
+                    .filter(|f| f.kind != "hidden")
+                    .map(|f| format!("{} ({})", f.name, f.kind))
+                    .collect();
+                blocks.push(block(
+                    Kind::Quote,
+                    format!("[form {}] {} {}  —  {}", form.id, form.method, form.action, names.join(", ")),
+                ));
+            }
+        }
+        self.lines = lay_out(&blocks, self.size.0.saturating_sub(1).min(WIDEST));
         self.scroll_to(self.page.top);
     }
 
@@ -375,8 +427,26 @@ impl View {
             }
             KeyCode::Enter if !self.input.trim().is_empty() => {
                 let line = std::mem::take(&mut self.input);
+                let trimmed = line.trim();
+                if trimmed == "cookies" {
+                    self.options.cookies = !self.options.cookies;
+                    let msg = if self.options.cookies {
+                        self.say(("Cookie-uri locale: PORNITE (doar pe acest calculator).", "Local cookies: ON (this computer only)."))
+                    } else {
+                        self.say(("Cookie-uri locale: OPRITE.", "Local cookies: OFF."))
+                    };
+                    self.message = msg.into();
+                    return true;
+                }
+                if trimmed == "cookies clear" {
+                    self.message = match web_core::cookie_clear(None) {
+                        Ok(n) => format!("{} {n}", self.say(("Cookie-uri șterse:", "Cookies erased:"))),
+                        Err(e) => e.detail,
+                    };
+                    return true;
+                }
                 let romanian = self.romanian;
-                let action = understand(&line, &self.page.links, &move |w: Words| if romanian { w.0 } else { w.1 });
+                let action = understand(&line, &self.page.links, &self.page.forms, &move |w: Words| if romanian { w.0 } else { w.1 });
                 return self.act(action);
             }
             _ => {}
@@ -507,7 +577,7 @@ fn show(line: &str, provider: &str, limit: usize, options: &Options) -> io::Resu
     let size = || terminal::size().map(|(w, h)| (w as usize, h as usize));
     let mut view = View::new(romanian(), provider, limit, options, size()?);
     if !line.trim().is_empty() {
-        let action = understand(line, &[], &|w: Words| w.1);
+        let action = understand(line, &[], &[], &|w: Words| w.1);
         if !view.act(action) {
             return Ok(());
         }
@@ -556,7 +626,7 @@ mod tests {
 
     fn long_page(name: &str) -> Page {
         let blocks = (0..30).map(|n| block(Kind::Text, format!("{name} line {n}"))).collect();
-        Page { title: name.into(), address: format!("https://{name}.example/"), blocks, links: Vec::new(), top: 0, again: None }
+        Page { title: name.into(), address: format!("https://{name}.example/"), blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: None }
     }
 
     #[test]
@@ -596,7 +666,7 @@ mod tests {
     #[test]
     fn a_typed_line_is_understood() {
         let links = vec!["https://a.example/".to_string(), "https://b.example/f.zip".to_string()];
-        let ask = |line: &str| understand(line, &links, &english);
+        let ask = |line: &str| understand(line, &links, &[], &english);
         assert_eq!(ask("2"), Action::Fetch(links[1].clone()));
         assert_eq!(ask("d2"), Action::Download(links[1].clone()));
         assert!(matches!(ask("3"), Action::Tell(_)));
@@ -622,6 +692,7 @@ mod tests {
             retrieved_at: String::new(),
             notes: vec!["n".into()],
             blocks,
+            forms: Vec::new(),
             id: None,
             stale: false,
             partial: false,

@@ -23,6 +23,9 @@ const HELP: &str = "gorilla-web: fetch and search for coding agents, and a view 
   gorilla-web cache stats      SQLite cache and local index statistics
   gorilla-web cache clear [--site HOST]
                                clear cached snapshots (all or one site)
+  gorilla-web cookies stats    local cookie jar statistics (cookies are off by default)
+  gorilla-web cookies clear [--site HOST]
+                               erase stored cookies (all or one site)
   gorilla-web sandbox-check    try what the process for page scripts must not be able to do
   gorilla-web --version
 
@@ -34,7 +37,9 @@ Options:
   --links            fetch: number links [n] in the text, addresses after it
   --objective TEXT   fetch: rank blocks for this task objective (BM25 + field boosts)
   --offline          fetch: serve from local SQLite cache only (zero network)
-  --site HOST        cache clear: restrict clearing to one site and its subdomains
+  --cookies          enable local cookie jar (off by default; stays on this computer)
+  --allow-post       explicitly authorize POST form submissions in agent mode
+  --site HOST        cache/cookies clear: restrict clearing to one site and its subdomains
   --output FILE      download: the new file to write
   --from POSITION    fetch: start there (when a page could not be saved)
   --save-body FILE   fetch: also write the body as received to a local file
@@ -108,6 +113,8 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
             "--stdio" => command.stdio = true,
             "--links" => options.links = true,
             "--offline" => options.offline = true,
+            "--cookies" => options.cookies = true,
+            "--allow-post" => options.allow_post = true,
             "--allow-private" => options.allow_private = true,
             "--third-party" => options.third_party = true,
             "--help" | "--version" => command.verb = arg,
@@ -267,6 +274,39 @@ fn run(command: &Command) -> Result<String, Failure> {
                 })
             }
             _ => Err(Failure::new(Status::InvalidRequest, "cache takes 'stats' or 'clear [--site HOST]'")),
+        },
+        "cookies" => match command.words.first().map(String::as_str) {
+            Some("stats") if command.words.len() == 1 => {
+                let st = web_core::cookie_stats()?;
+                Ok(if command.json {
+                    serde_json::json!({
+                        "status": "OK",
+                        "path": st.path,
+                        "cookies": st.cookies,
+                        "domains": st.domains,
+                    })
+                    .to_string()
+                } else {
+                    format!("OK cookies\npath: {}\ncookies: {}\ndomains: {}\n", st.path, st.cookies, st.domains)
+                })
+            }
+            Some("clear") if command.words.len() == 1 => {
+                let removed = web_core::cookie_clear(command.site.as_deref())?;
+                Ok(if command.json {
+                    serde_json::json!({
+                        "status": "OK",
+                        "removed": removed,
+                        "site": command.site,
+                    })
+                    .to_string()
+                } else {
+                    match &command.site {
+                        Some(host) => format!("OK erased {removed} cookie(s) for {host}\n"),
+                        None => format!("OK erased {removed} cookie(s)\n"),
+                    }
+                })
+            }
+            _ => Err(Failure::new(Status::InvalidRequest, "cookies takes 'stats' or 'clear [--site HOST]'")),
         },
         other => Err(Failure::new(Status::InvalidRequest, format!("unknown or incomplete command '{other}' (see gorilla-web --help)"))),
     }

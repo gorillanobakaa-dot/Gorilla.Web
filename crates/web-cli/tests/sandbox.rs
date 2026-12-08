@@ -118,3 +118,47 @@ fn pdfs_are_extracted_inside_the_sandbox() {
     assert!(scanned.contains("scanned"), "{scanned}");
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[test]
+fn cookies_are_off_by_default_opt_in_and_erasable() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let req = String::from_utf8_lossy(&request[..read]);
+            let has_cookie = req.to_ascii_lowercase().contains("cookie: token=ok");
+            let body = if has_cookie { "seen-cookie" } else { "no-cookie" };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: token=ok; Path=/; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+        }
+    });
+
+    let cache = std::env::temp_dir().join(format!("gorilla-web-cookie-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let url = format!("http://{address}/");
+
+    // Default (no --cookies): nothing stored, nothing sent.
+    let r1 = program().args(["fetch", &url, "--allow-private"]).env("GORILLA_WEB_CACHE", &cache).output().unwrap();
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("no-cookie"));
+    let st0 = program().args(["cookies", "stats", "--json"]).env("GORILLA_WEB_CACHE", &cache).output().unwrap();
+    assert!(String::from_utf8_lossy(&st0.stdout).contains("\"cookies\":0"), "{}", String::from_utf8_lossy(&st0.stdout));
+
+    // With --cookies: stores Set-Cookie and sends it on the next request.
+    let r2 = program().args(["fetch", &url, "--allow-private", "--cookies"]).env("GORILLA_WEB_CACHE", &cache).output().unwrap();
+    assert!(String::from_utf8_lossy(&r2.stdout).contains("no-cookie"));
+    let r3 = program().args(["fetch", &url, "--allow-private", "--cookies"]).env("GORILLA_WEB_CACHE", &cache).output().unwrap();
+    assert!(String::from_utf8_lossy(&r3.stdout).contains("seen-cookie"), "{}", String::from_utf8_lossy(&r3.stdout));
+
+    // Clear erases all cookies.
+    let clr = program().args(["cookies", "clear", "--json"]).env("GORILLA_WEB_CACHE", &cache).output().unwrap();
+    assert!(String::from_utf8_lossy(&clr.stdout).contains("\"removed\":1"), "{}", String::from_utf8_lossy(&clr.stdout));
+    let st1 = program().args(["cookies", "stats", "--json"]).env("GORILLA_WEB_CACHE", &cache).output().unwrap();
+    assert!(String::from_utf8_lossy(&st1.stdout).contains("\"cookies\":0"));
+
+    let _ = std::fs::remove_dir_all(&cache);
+}

@@ -66,6 +66,8 @@ pub struct Page {
     pub last_modified: Option<String>,
     pub max_age: Option<u64>,
     pub vary: Option<String>,
+    /// `(response_url, Set-Cookie header value)` pairs collected along the response chain.
+    pub set_cookies: Vec<(String, String)>,
 }
 
 /// A file written by `download`.
@@ -137,7 +139,37 @@ impl Client {
         if_none_match: Option<&str>,
         if_modified_since: Option<&str>,
     ) -> Result<Page, Failure> {
-        tokio::time::timeout(self.limits.deadline, self.follow(url, if_none_match, if_modified_since))
+        self.get_with_cookies(url, if_none_match, if_modified_since, None).await
+    }
+
+    pub async fn get_with_cookies(
+        &self,
+        url: &Url,
+        if_none_match: Option<&str>,
+        if_modified_since: Option<&str>,
+        cookie_header: Option<&str>,
+    ) -> Result<Page, Failure> {
+        tokio::time::timeout(
+            self.limits.deadline,
+            self.follow(url, None, if_none_match, if_modified_since, cookie_header),
+        )
+        .await
+        .unwrap_or_else(|_| Err(self.late()))
+    }
+
+    /// Submits an `application/x-www-form-urlencoded` POST request through the same policy and limits.
+    pub async fn post_form(
+        &self,
+        url: &Url,
+        fields: &[(String, String)],
+        cookie_header: Option<&str>,
+    ) -> Result<Page, Failure> {
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in fields {
+            encoded.append_pair(k, v);
+        }
+        let body = encoded.finish();
+        tokio::time::timeout(self.limits.deadline, self.follow(url, Some(body), None, None, cookie_header))
             .await
             .unwrap_or_else(|_| Err(self.late()))
     }
@@ -160,7 +192,7 @@ impl Client {
         if path.symlink_metadata().is_ok() {
             return Err(exists(std::io::ErrorKind::AlreadyExists.into()));
         }
-        let (final_url, mut response) = self.open(url, true, None, None).await?;
+        let (final_url, mut response, _) = self.open(url, true, None, None, None, None).await?;
         let status = response.status().as_u16();
         if status != 200 {
             let kind = match status {
@@ -215,22 +247,39 @@ impl Client {
         &self,
         first: &Url,
         as_stored: bool,
+        mut post_body: Option<String>,
         if_none_match: Option<&str>,
         if_modified_since: Option<&str>,
-    ) -> Result<(Url, reqwest::Response), Failure> {
+        cookie_header: Option<&str>,
+    ) -> Result<(Url, reqwest::Response, Vec<(String, String)>), Failure> {
         let mut url = first.clone();
+        let initial_origin = (first.scheme().to_string(), first.host_str().map(str::to_string), first.port_or_known_default());
+        let mut set_cookies = Vec::new();
         for hop in 0..=self.limits.max_redirects {
             self.policy.check_url(&url)?;
-            let mut request = self
-                .http
-                .get(url.clone())
+            let mut request = if let Some(body) = &post_body {
+                self.http
+                    .post(url.clone())
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(body.clone())
+            } else {
+                self.http.get(url.clone())
+            };
+            request = request
                 .header(header::ACCEPT, ACCEPT)
                 .header(header::ACCEPT_LANGUAGE, ACCEPT_LANGUAGE);
             if as_stored {
                 // No decompression: a .gz file must arrive as the .gz file.
                 request = request.header(header::ACCEPT_ENCODING, "identity");
             }
-            if hop == 0 {
+            if let Some(cookies) = cookie_header {
+                let same_origin = (url.scheme(), url.host_str(), url.port_or_known_default())
+                    == (initial_origin.0.as_str(), initial_origin.1.as_deref(), initial_origin.2);
+                if same_origin && !cookies.is_empty() {
+                    request = request.header(header::COOKIE, cookies);
+                }
+            }
+            if hop == 0 && post_body.is_none() {
                 if let Some(etag) = if_none_match {
                     request = request.header(header::IF_NONE_MATCH, etag);
                 }
@@ -239,6 +288,11 @@ impl Client {
                 }
             }
             let response = request.send().await.map_err(describe)?;
+            for hv in response.headers().get_all(header::SET_COOKIE) {
+                if let Ok(s) = hv.to_str() {
+                    set_cookies.push((url.to_string(), s.to_string()));
+                }
+            }
             let status = response.status().as_u16();
 
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -251,11 +305,14 @@ impl Client {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| url.join(v).ok())
                     .ok_or_else(|| Failure::new(Status::HttpError, format!("HTTP {status} without a usable Location")))?;
+                if matches!(status, 301 | 302 | 303) {
+                    post_body = None;
+                }
                 url = target;
                 continue;
             }
 
-            return Ok((url, response));
+            return Ok((url, response, set_cookies));
         }
         Err(Failure::new(
             Status::BlockedByPolicy,
@@ -266,10 +323,14 @@ impl Client {
     async fn follow(
         &self,
         first: &Url,
+        post_body: Option<String>,
         if_none_match: Option<&str>,
         if_modified_since: Option<&str>,
+        cookie_header: Option<&str>,
     ) -> Result<Page, Failure> {
-        let (url, mut response) = self.open(first, false, if_none_match, if_modified_since).await?;
+        let (url, mut response, set_cookies) = self
+            .open(first, false, post_body, if_none_match, if_modified_since, cookie_header)
+            .await?;
         let status = response.status().as_u16();
         let full_type = header_text(&response, header::CONTENT_TYPE);
         let cache_control = header_text(&response, header::CACHE_CONTROL);
@@ -294,6 +355,7 @@ impl Client {
                 last_modified,
                 max_age,
                 vary,
+                set_cookies,
             });
         }
 
@@ -348,6 +410,7 @@ impl Client {
             last_modified,
             max_age,
             vary,
+            set_cookies,
         })
     }
 }
@@ -510,5 +573,37 @@ mod tests {
     fn declared_charset_is_used() {
         assert_eq!(decode(b"caf\xe9", "text/html; charset=windows-1252"), "caf\u{e9}");
         assert_eq!(decode(b"<meta charset=\"iso-8859-2\">\xba", "text/html"), "<meta charset=\"iso-8859-2\">\u{15f}");
+    }
+
+    #[test]
+    fn post_form_and_cookies_work_through_policy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/submit", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if req.starts_with("POST /submit") && req.contains("q=hello+world") && req.contains("cookie: sid=1") {
+                "matched"
+            } else if req.starts_with("POST /submit") && req.contains("q=hello+world") && req.to_ascii_lowercase().contains("cookie: sid=1") {
+                "matched"
+            } else {
+                "miss"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: next=ok; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let c = client(true, Limits::default());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let page = rt
+            .block_on(c.post_form(&url, &[("q".into(), "hello world".into())], Some("sid=1")))
+            .unwrap();
+        assert_eq!(page.body, "matched");
+        assert_eq!(page.set_cookies.len(), 1);
+        assert!(page.set_cookies[0].1.starts_with("next=ok"));
     }
 }
