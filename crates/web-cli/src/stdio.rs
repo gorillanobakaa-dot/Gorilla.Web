@@ -26,7 +26,6 @@ struct Request {
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     objective: Option<String>,
     #[serde(default)]
     cursor: Option<String>,
@@ -153,6 +152,7 @@ fn build_command(req: &Request, max_tokens: usize) -> Result<Command, Failure> {
             save_body: req.save_body.clone(),
             user_agent,
             js,
+            objective: req.objective.clone(),
             limits: NetLimits { timeout_seconds, max_bytes: req.max_bytes },
             ..Options::default()
         },
@@ -351,6 +351,50 @@ mod tests {
         assert_eq!(resp2["id"].as_i64(), Some(11));
         assert_eq!(resp2["status"].as_str(), Some("OK"));
         assert!(resp2_raw.contains("TailMarker."));
+
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn stdio_fetch_with_objective_ranks_and_preserves_versions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::Read as _;
+                let _ = stream.read(&mut [0u8; 4096]);
+                let filler = (0..18)
+                    .map(|i| format!("<p>General background section {i} describing unrelated introductory topics and layout details.</p>"))
+                    .collect::<String>();
+                let dup = "<p>Repeated disclaimer text that appears verbatim in multiple places on the page.</p>";
+                let body = format!(
+                    "<html><head><title>API Guide</title></head><body><h1>Intro</h1>{filler}{dup}{dup}<h2>Cancellation</h2><pre><code>tokio::select! {{ _ = token.cancelled() => Status::Timeout }}</code></pre><p>Version 1.2.0 requires token.cancelled() before exit.</p><p>Version 1.3.0 requires token.cancelled() before exit.</p></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!("gorilla-web-stdio-obj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::env::set_var("GORILLA_WEB_CACHE", &cache);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let req = format!(
+            "{{\"id\":20,\"op\":\"fetch\",\"url\":\"http://{addr}/\",\"allow_private\":true,\"js\":\"off\",\"objective\":\"tokio::select token.cancelled()\",\"max_output_tokens\":600}}"
+        );
+        let raw = handle_line(&req, &rt);
+        let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(resp["id"].as_i64(), Some(20));
+        assert!(matches!(resp["status"].as_str(), Some("OK" | "PARTIAL")));
+        assert!(raw.contains("tokio::select!"));
+        assert!(raw.contains("1.2.0"));
+        assert!(raw.contains("1.3.0"));
+        assert!(raw.contains("1 duplicate block(s) collapsed"));
 
         let _ = std::fs::remove_dir_all(&cache);
     }

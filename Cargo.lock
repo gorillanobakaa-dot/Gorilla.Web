@@ -4264,6 +4264,7 @@ dependencies = [
  "tokio",
  "url",
  "web-extract",
+ "web-index",
  "web-js",
  "web-net",
  "web-policy",
@@ -4277,6 +4278,14 @@ dependencies = [
  "scraper",
  "serde",
  "url",
+]
+
+[[package]]
+name = "web-index"
+version = "0.1.5"
+dependencies = [
+ "serde",
+ "web-extract",
 ]
 
 [[package]]
