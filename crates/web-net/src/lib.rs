@@ -60,6 +60,10 @@ pub struct Page {
     pub body: String,
     pub no_store: bool,
     pub retry_after: Option<u64>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub max_age: Option<u64>,
+    pub vary: Option<String>,
 }
 
 /// A file written by `download`.
@@ -122,7 +126,16 @@ impl Client {
     }
 
     pub async fn get(&self, url: &Url) -> Result<Page, Failure> {
-        tokio::time::timeout(self.limits.deadline, self.follow(url))
+        self.get_conditional(url, None, None).await
+    }
+
+    pub async fn get_conditional(
+        &self,
+        url: &Url,
+        if_none_match: Option<&str>,
+        if_modified_since: Option<&str>,
+    ) -> Result<Page, Failure> {
+        tokio::time::timeout(self.limits.deadline, self.follow(url, if_none_match, if_modified_since))
             .await
             .unwrap_or_else(|_| Err(self.late()))
     }
@@ -145,7 +158,7 @@ impl Client {
         if path.symlink_metadata().is_ok() {
             return Err(exists(std::io::ErrorKind::AlreadyExists.into()));
         }
-        let (final_url, mut response) = self.open(url, true).await?;
+        let (final_url, mut response) = self.open(url, true, None, None).await?;
         let status = response.status().as_u16();
         if status != 200 {
             let kind = match status {
@@ -196,7 +209,13 @@ impl Client {
     }
 
     /// Follows redirects, checking every address, and returns the first other answer.
-    async fn open(&self, first: &Url, as_stored: bool) -> Result<(Url, reqwest::Response), Failure> {
+    async fn open(
+        &self,
+        first: &Url,
+        as_stored: bool,
+        if_none_match: Option<&str>,
+        if_modified_since: Option<&str>,
+    ) -> Result<(Url, reqwest::Response), Failure> {
         let mut url = first.clone();
         for hop in 0..=self.limits.max_redirects {
             self.policy.check_url(&url)?;
@@ -208,6 +227,14 @@ impl Client {
             if as_stored {
                 // No decompression: a .gz file must arrive as the .gz file.
                 request = request.header(header::ACCEPT_ENCODING, "identity");
+            }
+            if hop == 0 {
+                if let Some(etag) = if_none_match {
+                    request = request.header(header::IF_NONE_MATCH, etag);
+                }
+                if let Some(lm) = if_modified_since {
+                    request = request.header(header::IF_MODIFIED_SINCE, lm);
+                }
             }
             let response = request.send().await.map_err(describe)?;
             let status = response.status().as_u16();
@@ -234,13 +261,38 @@ impl Client {
         ))
     }
 
-    async fn follow(&self, first: &Url) -> Result<Page, Failure> {
-        let (url, mut response) = self.open(first, false).await?;
+    async fn follow(
+        &self,
+        first: &Url,
+        if_none_match: Option<&str>,
+        if_modified_since: Option<&str>,
+    ) -> Result<Page, Failure> {
+        let (url, mut response) = self.open(first, false, if_none_match, if_modified_since).await?;
         let status = response.status().as_u16();
         let full_type = header_text(&response, header::CONTENT_TYPE);
-        let no_store = header_text(&response, header::CACHE_CONTROL).contains("no-store");
+        let cache_control = header_text(&response, header::CACHE_CONTROL);
+        let no_store = cache_control.contains("no-store");
+        let max_age = parse_max_age(&cache_control);
+        let etag = header_raw(&response, header::ETAG);
+        let last_modified = header_raw(&response, header::LAST_MODIFIED);
+        let vary = header_raw(&response, header::VARY);
         let retry_after = header_text(&response, header::RETRY_AFTER).trim().parse().ok();
         let content_type = full_type.split(';').next().unwrap_or("").trim().to_string();
+
+        if status == 304 {
+            return Ok(Page {
+                final_url: url,
+                status,
+                body: String::new(),
+                content_type,
+                no_store,
+                retry_after,
+                etag,
+                last_modified,
+                max_age,
+                vary,
+            });
+        }
 
         let textual = content_type.is_empty()
             || content_type.starts_with("text/")
@@ -271,8 +323,37 @@ impl Client {
             content_type,
             no_store,
             retry_after,
+            etag,
+            last_modified,
+            max_age,
+            vary,
         })
     }
+}
+
+fn header_raw(response: &reqwest::Response, name: header::HeaderName) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_max_age(cache_control: &str) -> Option<u64> {
+    if cache_control.contains("no-cache") {
+        return Some(0);
+    }
+    for part in cache_control.split(',') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("max-age=") {
+            let digits = rest.trim_matches('"');
+            if let Ok(secs) = digits.parse::<u64>() {
+                return Some(secs);
+            }
+        }
+    }
+    None
 }
 
 fn header_text(response: &reqwest::Response, name: header::HeaderName) -> String {

@@ -65,6 +65,10 @@ struct Request {
     output: Option<PathBuf>,
     #[serde(default)]
     save_body: Option<PathBuf>,
+    #[serde(default)]
+    offline: Option<bool>,
+    #[serde(default)]
+    site: Option<String>,
 }
 
 fn env_opt(name: &str) -> Option<String> {
@@ -145,6 +149,7 @@ fn build_command(req: &Request, max_tokens: usize) -> Result<Command, Failure> {
         stdio: false,
         from: req.from.clone(),
         output: req.output.clone(),
+        site: req.site.clone(),
         options: Options {
             links: req.links.unwrap_or(false),
             allow_private: req.allow_private.unwrap_or(false),
@@ -153,6 +158,7 @@ fn build_command(req: &Request, max_tokens: usize) -> Result<Command, Failure> {
             user_agent,
             js,
             objective: req.objective.clone(),
+            offline: req.offline.unwrap_or(false),
             limits: NetLimits { timeout_seconds, max_bytes: req.max_bytes },
             ..Options::default()
         },
@@ -164,7 +170,7 @@ fn dispatch(req: &Request, runtime: &tokio::runtime::Runtime) -> Result<String, 
         "ping" | "capabilities" => Ok(serde_json::json!({
             "status": "OK",
             "version": env!("CARGO_PKG_VERSION"),
-            "ops": ["ping", "capabilities", "fetch", "search", "more", "download"],
+            "ops": ["ping", "capabilities", "fetch", "search", "more", "download", "cache_stats", "cache_clear"],
             "providers": PROVIDERS,
             "tokenizer": "estimate-v1",
         })
@@ -227,6 +233,27 @@ fn dispatch(req: &Request, runtime: &tokio::runtime::Runtime) -> Result<String, 
                 "bytes": done.bytes,
                 "content_type": done.content_type,
                 "sha256": done.sha256,
+            })
+            .to_string())
+        }
+        "cache_stats" => {
+            let st = web_core::cache_stats()?;
+            Ok(serde_json::json!({
+                "status": "OK",
+                "path": st.path,
+                "entries": st.entries,
+                "hosts": st.hosts,
+                "total_bytes": st.total_bytes,
+                "db_bytes": st.db_bytes,
+            })
+            .to_string())
+        }
+        "cache_clear" => {
+            let removed = web_core::cache_clear(req.site.as_deref())?;
+            Ok(serde_json::json!({
+                "status": "OK",
+                "removed": removed,
+                "site": req.site,
             })
             .to_string())
         }
@@ -395,6 +422,87 @@ mod tests {
         assert!(raw.contains("1.2.0"));
         assert!(raw.contains("1.3.0"));
         assert!(raw.contains("1 duplicate block(s) collapsed"));
+
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn stdio_sqlite_cache_304_stale_and_local_search() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            // First request: 200 OK with ETag and max-age=0 (immediately stale offline)
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.read(&mut [0u8; 4096]);
+                let body = "<html><head><title>Sqlite Note</title></head><body><h1>Cache</h1><p>Persistent FTS5 index stores snapshots with ETag revalidation.</p></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: \"abc123\"\r\nCache-Control: max-age=0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            // Second request: verify If-None-Match and answer 304 Not Modified
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req_txt.to_ascii_lowercase().contains("if-none-match: \"abc123\"") {
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"abc123\"\r\nCache-Control: max-age=0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let cache = std::env::temp_dir().join(format!("gorilla-web-stdio-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::env::set_var("GORILLA_WEB_CACHE", &cache);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let url = format!("http://{addr}/");
+
+        // 1. Initial fetch -> OK, stored in SQLite
+        let r1: serde_json::Value = serde_json::from_str(&handle_line(
+            &format!("{{\"id\":30,\"op\":\"fetch\",\"url\":\"{url}\",\"allow_private\":true,\"js\":\"off\"}}"),
+            &rt,
+        ))
+        .unwrap();
+        assert_eq!(r1["status"].as_str(), Some("OK"));
+
+        // 2. Conditional revalidate -> 304 Not Modified -> OK with revalidation note
+        let r2_raw = handle_line(
+            &format!("{{\"id\":31,\"op\":\"fetch\",\"url\":\"{url}\",\"allow_private\":true,\"js\":\"off\"}}"),
+            &rt,
+        );
+        let r2: serde_json::Value = serde_json::from_str(&r2_raw).unwrap();
+        assert_eq!(r2["status"].as_str(), Some("OK"));
+        assert!(r2_raw.contains("304 Not Modified"));
+
+        // 3. Offline fetch of max-age=0 entry -> STALE
+        let r3: serde_json::Value = serde_json::from_str(&handle_line(
+            &format!("{{\"id\":32,\"op\":\"fetch\",\"url\":\"{url}\",\"allow_private\":true,\"js\":\"off\",\"offline\":true}}"),
+            &rt,
+        ))
+        .unwrap();
+        assert_eq!(r3["status"].as_str(), Some("STALE"));
+
+        // 4. Local FTS5 search -> finds cached page offline
+        let r4_raw = handle_line(
+            "{\"id\":33,\"op\":\"search\",\"query\":\"FTS5 revalidation\",\"provider\":\"local\"}",
+            &rt,
+        );
+        let r4: serde_json::Value = serde_json::from_str(&r4_raw).unwrap();
+        assert_eq!(r4["status"].as_str(), Some("OK"));
+        assert!(r4_raw.contains("Sqlite Note"));
+
+        // 5. cache_stats and cache_clear
+        let st: serde_json::Value = serde_json::from_str(&handle_line("{\"id\":34,\"op\":\"cache_stats\"}", &rt)).unwrap();
+        assert_eq!(st["entries"].as_u64(), Some(1));
+        let cl: serde_json::Value = serde_json::from_str(&handle_line("{\"id\":35,\"op\":\"cache_clear\"}", &rt)).unwrap();
+        assert_eq!(cl["removed"].as_u64(), Some(1));
 
         let _ = std::fs::remove_dir_all(&cache);
     }

@@ -64,7 +64,7 @@ pub const STRONG: &[&str] = &["open-meteo", "duckduckgo", "brave", "naver"];
 /// The engine that answers the question itself, not with pages about it.
 pub const ANSWERS: &str = "open-meteo";
 pub const PROVIDERS: &[&str] =
-    &["auto", "duckduckgo", "brave", "seznam", "marginalia", "wikipedia", "bing", "google", "stackoverflow", "open-meteo"];
+    &["auto", "local", "duckduckgo", "brave", "seznam", "marginalia", "wikipedia", "bing", "google", "stackoverflow", "hn", "open-meteo"];
 
 pub fn provider(id: &str) -> Option<Box<dyn Provider>> {
     Some(match id {
@@ -76,6 +76,7 @@ pub fn provider(id: &str) -> Option<Box<dyn Provider>> {
         "marginalia" => Box::new(Marginalia),
         "wikipedia" => Box::new(Wikipedia),
         "stackoverflow" => Box::new(StackOverflow),
+        "hn" => Box::new(HackerNews),
         "google" => Box::new(Google),
         "bing" => Box::new(Bing),
         _ => return None,
@@ -577,6 +578,71 @@ impl Provider for Bing {
     }
 }
 
+/// Hacker News via Algolia's public JSON API (`hn.algolia.com`, no key or JS required).
+pub struct HackerNews;
+
+impl Provider for HackerNews {
+    fn id(&self) -> &'static str {
+        "hn"
+    }
+
+    fn operator(&self) -> &'static str {
+        "hn.algolia.com"
+    }
+
+    fn search<'a>(&'a self, client: &'a Client, query: &'a Query) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let n = query.limit.clamp(1, 20).to_string();
+            let url = with_query("https://hn.algolia.com/api/v1/search", &[("query", &query.words), ("hitsPerPage", &n)]);
+            let page = client.get(&url).await?;
+            check(&page)?;
+            parse_hn(&page.body, query.limit)
+                .ok_or_else(|| Failure::new(Status::UnsupportedContent, "unexpected hn.algolia.com JSON response"))
+        })
+    }
+}
+
+pub fn parse_hn(json: &str, limit: usize) -> Option<Vec<Hit>> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let items = root.get("hits")?.as_array()?;
+    let mut hits = Vec::new();
+    for item in items {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("story_title").and_then(|v| v.as_str()))
+            .map(squeeze)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let object_id = item.get("objectID").and_then(|v| v.as_str()).unwrap_or("");
+        let fallback_url = (!object_id.is_empty()).then(|| format!("https://news.ycombinator.com/item?id={object_id}"));
+        let raw_url = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(fallback_url);
+        let Some(raw_url) = raw_url else { continue };
+        let Ok(url) = Url::parse(&raw_url) else { continue };
+        let points = item.get("points").and_then(|v| v.as_i64()).unwrap_or(0);
+        let comments = item.get("num_comments").and_then(|v| v.as_i64()).unwrap_or(0);
+        let author = item.get("author").and_then(|v| v.as_str()).unwrap_or("");
+        let mut snippet = format!("{points} points, {comments} comments");
+        if !author.is_empty() {
+            snippet.push_str(&format!(" by {author}"));
+        }
+        if !object_id.is_empty() && !raw_url.contains("news.ycombinator.com") {
+            snippet.push_str(&format!("; HN: https://news.ycombinator.com/item?id={object_id}"));
+        }
+        if let Some(h) = hit(title, &url, snippet) {
+            hits.push(h);
+        }
+    }
+    Some(dedup(hits.into_iter(), limit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,7 +707,13 @@ mod tests {
 
     #[test]
     fn every_listed_engine_exists() {
-        for name in PROVIDERS.iter().filter(|n| **n != DEFAULT_PROVIDER).chain(GROUPS.iter().copied().flatten()).chain(KEPT_WHOLE).chain(STRONG) {
+        for name in PROVIDERS
+            .iter()
+            .filter(|n| **n != DEFAULT_PROVIDER && **n != "local")
+            .chain(GROUPS.iter().copied().flatten())
+            .chain(KEPT_WHOLE)
+            .chain(STRONG)
+        {
             assert_eq!(provider(name).map(|p| p.id()), Some(*name));
         }
     }
@@ -663,5 +735,13 @@ mod tests {
         .unwrap();
         assert_eq!(hits[0].title, "Why \"select\"?");
         assert_eq!(hits[0].snippet, "score 3, 1 answers (one accepted); tags: rust");
+        let hn_hits = parse_hn(
+            r#"{"hits":[{"objectID":"12345","title":"Rust 1.90","url":"https://blog.rust-lang.org/","points":420,"num_comments":99,"author":"alice"}]}"#,
+            5,
+        )
+        .unwrap();
+        assert_eq!(hn_hits.len(), 1);
+        assert_eq!(hn_hits[0].site, "blog.rust-lang.org");
+        assert!(hn_hits[0].snippet.contains("420 points, 99 comments by alice"));
     }
 }

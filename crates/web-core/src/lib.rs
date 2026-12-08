@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+pub use web_cache::CacheStats;
 pub use web_extract::{Block, Kind, LINK_START};
 use web_net::{Client, Limits, Page};
 pub use web_net::DEFAULT_USER_AGENT;
@@ -77,6 +78,8 @@ pub struct Options {
     pub person: bool,
     /// Optional relevance query for ranking extracted blocks (Stage 7 BM25).
     pub objective: Option<String>,
+    /// Serve only from local SQLite cache with zero network requests (Stage 10).
+    pub offline: bool,
 }
 
 /// Network limits a caller may change.
@@ -99,6 +102,7 @@ impl Default for Options {
             third_party: false,
             person: false,
             objective: None,
+            offline: false,
         }
     }
 }
@@ -121,9 +125,39 @@ pub struct Document {
     pub retrieved_at: String,
     pub notes: Vec<String>,
     pub blocks: Vec<Block>,
+    /// True when this document is a stale cached copy (emits `STALE`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
     /// Name of the saved copy; None when it may not be or could not be saved.
     #[serde(skip)]
     pub id: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn js_label(js: Js) -> &'static str {
+    match js {
+        Js::Auto => "auto",
+        Js::On => "on",
+        Js::Off => "off",
+    }
+}
+
+fn open_cache() -> Option<web_cache::Cache> {
+    let dir = cache_dir()?;
+    web_cache::Cache::open(&dir).ok()
+}
+
+pub fn cache_stats() -> Result<CacheStats, Failure> {
+    let cache = open_cache().ok_or_else(|| Failure::new(Status::OfflineMiss, "cache directory unavailable"))?;
+    cache.stats().map_err(|e| Failure::new(Status::InvalidRequest, e))
+}
+
+pub fn cache_clear(site: Option<&str>) -> Result<usize, Failure> {
+    let mut cache = open_cache().ok_or_else(|| Failure::new(Status::OfflineMiss, "cache directory unavailable"))?;
+    cache.clear(site).map_err(|e| Failure::new(Status::InvalidRequest, e))
 }
 
 fn address_of(address: &str) -> Result<Url, Failure> {
@@ -146,8 +180,71 @@ pub async fn download(address: &str, path: &Path, options: &Options) -> Result<D
 
 pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure> {
     let url = address_of(address)?;
+    let js_mode = js_label(options.js);
+    let cached = open_cache().and_then(|c| c.get_by_url(url.as_str(), &options.user_agent, js_mode));
+
+    if options.offline {
+        let Some(snap) = cached else {
+            return Err(Failure::new(Status::OfflineMiss, "not in local cache (offline mode)"));
+        };
+        let mut doc: Document = serde_json::from_str(&snap.doc_json)
+            .map_err(|_| Failure::new(Status::OfflineMiss, "cached document could not be read"))?;
+        doc.id = Some(snap.id.clone());
+        if snap.is_fresh(web_cache::now_unix(), web_cache::DEFAULT_TTL_SECS) {
+            doc.notes.push("served from local cache (offline)".into());
+        } else {
+            doc.stale = true;
+            doc.notes.push("stale cached copy (offline; TTL expired)".into());
+        }
+        return Ok(doc);
+    }
+
     let client = client(options)?;
-    let page = client.get(&url).await?;
+
+    // hn.algolia.com is a client-side SPA backed by its own public same-origin JSON API.
+    if url.host_str() == Some("hn.algolia.com") && !url.path().starts_with("/api/") {
+        return fetch_hn_algolia(&client, &url, options).await;
+    }
+
+    let cond_etag = cached.as_ref().and_then(|c| c.etag.as_deref());
+    let cond_lm = cached.as_ref().and_then(|c| c.last_modified.as_deref());
+    let page = match client.get_conditional(&url, cond_etag, cond_lm).await {
+        Ok(page) => page,
+        Err(failure) => {
+            if matches!(failure.status, Status::Timeout | Status::NetworkError | Status::HttpError) {
+                if let Some(snap) = cached {
+                    if let Ok(mut doc) = serde_json::from_str::<Document>(&snap.doc_json) {
+                        doc.id = Some(snap.id);
+                        doc.stale = true;
+                        doc.notes.push(format!("stale cached copy: origin failed ({})", failure.detail));
+                        return Ok(doc);
+                    }
+                }
+            }
+            return Err(failure);
+        }
+    };
+
+    if page.status == 304 {
+        if let Some(snap) = cached {
+            if let Ok(mut doc) = serde_json::from_str::<Document>(&snap.doc_json) {
+                if let Some(cache) = open_cache() {
+                    let _ = cache.touch_fresh(
+                        &snap.id,
+                        web_cache::now_unix(),
+                        page.etag.as_deref(),
+                        page.last_modified.as_deref(),
+                        page.max_age,
+                    );
+                }
+                doc.id = Some(snap.id);
+                doc.stale = false;
+                doc.notes.push("revalidated via HTTP 304 Not Modified".into());
+                return Ok(doc);
+            }
+        }
+    }
+
     if let Some(path) = &options.save_body {
         std::fs::write(path, &page.body)
             .map_err(|e| Failure::new(Status::InvalidRequest, format!("cannot write --save-body: {e}")))?;
@@ -253,12 +350,54 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
         retrieved_at: now(),
         notes,
         blocks: extracted.blocks,
+        stale: false,
         id: None,
     };
     if !page.no_store {
-        document.id = save(&document, None);
+        document.id = save_snapshot(&document, None, Some(&page), options);
     }
     Ok(document)
+}
+
+async fn fetch_hn_algolia(client: &Client, url: &Url, options: &Options) -> Result<Document, Failure> {
+    let query = url
+        .query_pairs()
+        .find(|(k, _)| k == "query" || k == "q")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    let mut api = Url::parse("https://hn.algolia.com/api/v1/search").expect("static URL");
+    api.query_pairs_mut().append_pair("query", &query).append_pair("hitsPerPage", "10");
+    let page = client.get(&api).await?;
+    check_status(&page)?;
+    let hits = web_search::parse_hn(&page.body, 10)
+        .ok_or_else(|| Failure::new(Status::UnsupportedContent, "unexpected hn.algolia.com JSON response"))?;
+    let blocks: Vec<Block> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| Block {
+            kind: Kind::Link,
+            text: format!("{}. {} [{}]\n{}\n{}", i + 1, h.title, h.site, h.url, h.snippet),
+            lang: String::new(),
+        })
+        .collect();
+    let title = if query.is_empty() {
+        "HN Search (hn.algolia.com)".to_string()
+    } else {
+        format!("HN Search: {query}")
+    };
+    let mut doc = Document {
+        url: url.to_string(),
+        title,
+        retrieved_at: now(),
+        notes: vec![format!("{} results via hn.algolia.com public JSON API", blocks.len())],
+        blocks,
+        stale: false,
+        id: None,
+    };
+    if !page.no_store {
+        doc.id = save_snapshot(&doc, None, Some(&page), options);
+    }
+    Ok(doc)
 }
 
 fn text_of(html: &str, base: &Url, options: &Options) -> web_extract::Extracted {
@@ -288,8 +427,42 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         return Err(Failure::new(Status::InvalidRequest, format!("providers: {}", PROVIDERS.join(", "))));
     }
     let limit = limit.clamp(1, 20);
+    if provider == "local" {
+        let hits = open_cache().map(|c| c.search_local(words, limit)).unwrap_or_default();
+        let blocks: Vec<Block> = hits
+            .iter()
+            .enumerate()
+            .map(|(rank, h)| Block {
+                kind: Kind::Link,
+                text: format!("{}. {} [{}]\n{}\n{}", rank + 1, h.title, h.site, h.url, h.snippet),
+                lang: String::new(),
+            })
+            .collect();
+        let note = if blocks.is_empty() {
+            "no matches in local SQLite cache (offline)".to_string()
+        } else {
+            format!("{} results from local SQLite FTS5 index (offline)", blocks.len())
+        };
+        return Ok(Document {
+            url: "search:local".into(),
+            title: words.to_string(),
+            retrieved_at: now(),
+            notes: vec![note],
+            blocks,
+            stale: false,
+            id: None,
+        });
+    }
     let id = name_of(&format!("search\n{}\n{}\n{provider}\n{limit}\n{words}", env!("CARGO_PKG_VERSION"), options.person));
-    if age(&format!("{id}.json")).is_some_and(|a| a < SEARCH_FRESH) {
+    if let Some(snap) = open_cache().and_then(|c| c.get_by_id(&id)) {
+        if snap.is_fresh(web_cache::now_unix(), SEARCH_FRESH.as_secs()) {
+            if let Ok(mut document) = serde_json::from_str::<Document>(&snap.doc_json) {
+                document.id = Some(id);
+                document.notes.push("saved copy of the same search, nothing was sent".into());
+                return Ok(document);
+            }
+        }
+    } else if age(&format!("{id}.json")).is_some_and(|a| a < SEARCH_FRESH) {
         if let Ok(mut document) = open(&id) {
             document.notes.push("saved copy of the same search, nothing was sent".into());
             return Ok(document);
@@ -395,6 +568,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
                 retrieved_at: now(),
                 notes: vec!["the engine reports no results".into()],
                 blocks: Vec::new(),
+                stale: false,
                 id: None,
             }),
             Some(f) if !auto => Err(f),
@@ -442,9 +616,10 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         retrieved_at: now(),
         notes,
         blocks,
+        stale: false,
         id: None,
     };
-    document.id = save(&document, Some(id));
+    document.id = save_snapshot(&document, Some(id), None, options);
     Ok(document)
 }
 
@@ -454,6 +629,11 @@ pub fn open(id: &str) -> Result<Document, Failure> {
         return Err(Failure::new(Status::InvalidRequest, "not a cursor"));
     }
     let miss = || Failure::new(Status::OfflineMiss, "that saved document is gone; fetch it again");
+    if let Some(snap) = open_cache().and_then(|c| c.get_by_id(id)) {
+        let mut document: Document = serde_json::from_str(&snap.doc_json).map_err(|_| miss())?;
+        document.id = Some(id.to_string());
+        return Ok(document);
+    }
     let path = cache_dir().ok_or_else(miss)?.join(format!("{id}.json"));
     let text = std::fs::read_to_string(path).map_err(|_| miss())?;
     let mut document: Document = serde_json::from_str(&text).map_err(|_| miss())?;
@@ -646,9 +826,34 @@ fn name_of(text: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn save(document: &Document, id: Option<String>) -> Option<String> {
+fn save_snapshot(document: &Document, id: Option<String>, page: Option<&Page>, options: &Options) -> Option<String> {
     let text = serde_json::to_string(document).ok()?;
     let id = id.unwrap_or_else(|| name_of(&text));
+    if let Some(mut cache) = open_cache() {
+        let annotated = web_index::annotate(&document.blocks);
+        let indexed: Vec<(String, String)> = annotated
+            .into_iter()
+            .filter(|ab| ab.block.kind != Kind::Heading)
+            .map(|ab| (ab.heading_path.join(" > "), ab.block.text))
+            .collect();
+        let snap = web_cache::SnapshotInput {
+            id: &id,
+            url: &document.url,
+            title: &document.title,
+            retrieved_at: &document.retrieved_at,
+            fetched_unix: web_cache::now_unix(),
+            etag: page.and_then(|p| p.etag.as_deref()),
+            last_modified: page.and_then(|p| p.last_modified.as_deref()),
+            max_age: page.and_then(|p| p.max_age),
+            vary: page.and_then(|p| p.vary.as_deref()),
+            user_agent: &options.user_agent,
+            js_mode: js_label(options.js),
+            doc_json: &text,
+        };
+        if cache.put(&snap, &indexed).is_ok() {
+            return Some(id);
+        }
+    }
     let dir = cache_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(dir.join(format!("{id}.json")), text).ok()?;

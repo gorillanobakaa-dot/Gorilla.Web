@@ -20,6 +20,9 @@ const HELP: &str = "gorilla-web: fetch and search for coding agents, and a view 
   gorilla-web download URL --output FILE
                                save a file, print its SHA-256 (never overwrites or runs it)
   gorilla-web agent --stdio    JSONL request/response protocol over stdin/stdout
+  gorilla-web cache stats      SQLite cache and local index statistics
+  gorilla-web cache clear [--site HOST]
+                               clear cached snapshots (all or one site)
   gorilla-web sandbox-check    try what the process for page scripts must not be able to do
   gorilla-web --version
 
@@ -30,12 +33,14 @@ Options:
   --third-party      fetch: let a page's scripts use other sites than its own
   --links            fetch: number links [n] in the text, addresses after it
   --objective TEXT   fetch: rank blocks for this task objective (BM25 + field boosts)
+  --offline          fetch: serve from local SQLite cache only (zero network)
+  --site HOST        cache clear: restrict clearing to one site and its subdomains
   --output FILE      download: the new file to write
   --from POSITION    fetch: start there (when a page could not be saved)
   --save-body FILE   fetch: also write the body as received to a local file
   --provider NAME    search: auto (default, asks engines until there are enough results),
-                     duckduckgo, brave, seznam, marginalia, wikipedia, bing, google,
-                     stackoverflow, open-meteo (the weather of a place)
+                     local (offline SQLite FTS5 index), duckduckgo, brave, seznam, marginalia,
+                     wikipedia, bing, google, stackoverflow, hn, open-meteo (the weather)
   --limit N          search: number of results, 1 to 20 (default 8)
   --timeout SECONDS  deadline including redirects (default 30; download 600)
   --max-bytes N      largest body (default 4194304; download 104857600)
@@ -58,6 +63,7 @@ pub(crate) struct Command {
     /// Where to start in a page that could not be saved.
     from: Option<String>,
     output: Option<std::path::PathBuf>,
+    site: Option<String>,
     options: Options,
 }
 
@@ -74,6 +80,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
         stdio: false,
         from: None,
         output: None,
+        site: None,
         options: Options {
             user_agent: env("GORILLA_WEB_USER_AGENT").unwrap_or_else(|| DEFAULT_USER_AGENT.into()),
             limits: NetLimits::default(),
@@ -100,6 +107,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
             "--json" => command.json = true,
             "--stdio" => command.stdio = true,
             "--links" => options.links = true,
+            "--offline" => options.offline = true,
             "--allow-private" => options.allow_private = true,
             "--third-party" => options.third_party = true,
             "--help" | "--version" => command.verb = arg,
@@ -111,6 +119,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
                     "--objective" => options.objective = Some(value),
                     "--from" => command.from = Some(value),
                     "--output" => command.output = Some(value.into()),
+                    "--site" => command.site = Some(value),
                     "--js" => {
                         options.js = match value.as_str() {
                             "auto" => Js::Auto,
@@ -158,6 +167,7 @@ pub(crate) fn respond(command: &Command, document: &Document, start: Position) -
         title: document.title.clone(),
         retrieved_at: document.retrieved_at.clone(),
         notes,
+        stale: document.stale,
     };
     pack(&header, &document.blocks, start, command.max_tokens, command.json, |p| match &document.id {
         Some(id) => format!("{id}:{}", p.to_text()),
@@ -219,6 +229,44 @@ fn run(command: &Command) -> Result<String, Failure> {
             let (id, start) = words.split_once(':').ok_or_else(bad)?;
             respond(command, &web_core::open(id)?, position(start)?)
         }
+        "cache" => match command.words.first().map(String::as_str) {
+            Some("stats") if command.words.len() == 1 => {
+                let st = web_core::cache_stats()?;
+                Ok(if command.json {
+                    serde_json::json!({
+                        "status": "OK",
+                        "path": st.path,
+                        "entries": st.entries,
+                        "hosts": st.hosts,
+                        "total_bytes": st.total_bytes,
+                        "db_bytes": st.db_bytes,
+                    })
+                    .to_string()
+                } else {
+                    format!(
+                        "OK cache\npath: {}\nentries: {}\nhosts: {}\ntotal_bytes: {}\ndb_bytes: {}\n",
+                        st.path, st.entries, st.hosts, st.total_bytes, st.db_bytes
+                    )
+                })
+            }
+            Some("clear") if command.words.len() == 1 => {
+                let removed = web_core::cache_clear(command.site.as_deref())?;
+                Ok(if command.json {
+                    serde_json::json!({
+                        "status": "OK",
+                        "removed": removed,
+                        "site": command.site,
+                    })
+                    .to_string()
+                } else {
+                    match &command.site {
+                        Some(host) => format!("OK cleared {removed} cached entry(ies) for {host}\n"),
+                        None => format!("OK cleared {removed} cached entry(ies)\n"),
+                    }
+                })
+            }
+            _ => Err(Failure::new(Status::InvalidRequest, "cache takes 'stats' or 'clear [--site HOST]'")),
+        },
         other => Err(Failure::new(Status::InvalidRequest, format!("unknown or incomplete command '{other}' (see gorilla-web --help)"))),
     }
 }
