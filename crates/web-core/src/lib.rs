@@ -128,6 +128,9 @@ pub struct Document {
     /// True when this document is a stale cached copy (emits `STALE`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub stale: bool,
+    /// True when extraction was partial (e.g. scanned or truncated PDF).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
     /// Name of the saved copy; None when it may not be or could not be saved.
     #[serde(skip)]
     pub id: Option<String>,
@@ -246,59 +249,76 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
     }
 
     if let Some(path) = &options.save_body {
-        std::fs::write(path, &page.body)
+        let raw = if page.raw_bytes.is_empty() { page.body.as_bytes() } else { page.raw_bytes.as_slice() };
+        std::fs::write(path, raw)
             .map_err(|e| Failure::new(Status::InvalidRequest, format!("cannot write --save-body: {e}")))?;
     }
     check_status(&page)?;
 
-    let html = is_html(&page);
-    let mut extracted = if html {
-        text_of(&page.body, &page.final_url, options)
-    } else {
-        web_extract::plain(&page.body, page.content_type.contains("json") || page.content_type.contains("xml"))
-    };
     let mut page = page;
     let mut script_notes = Vec::new();
-    if html {
-        let verdict = check_content(&page.body, &extracted.blocks);
-        // A challenge is reported before any of its scripts could run.
-        if let Err(f) = &verdict {
-            if f.status == Status::CaptchaRequired {
-                return Err(f.clone());
-            }
-        }
-        let scripted = page.body.to_ascii_lowercase().contains("<script");
-        let run = match options.js {
-            Js::Off => false,
-            Js::On => scripted,
-            Js::Auto => scripted && (verdict.is_err() || length(&extracted.blocks) < LITTLE_TEXT),
+    let mut partial = false;
+    let mut extracted = if is_pdf(&page) {
+        let report = web_js::sandbox::extract_pdf(&page.raw_bytes)
+            .map_err(|e| Failure::new(Status::UnsupportedApi, e))?
+            .map_err(|e| match e {
+                web_extract::pdf::PdfError::Encrypted => {
+                    Failure::new(Status::AccessDenied, "PDF is encrypted and requires a password")
+                }
+                web_extract::pdf::PdfError::Invalid(why) => Failure::new(Status::UnsupportedContent, why),
+            })?;
+        partial = report.scanned_pages > 0 || report.truncated_pages > 0;
+        script_notes = report.notes;
+        report.extracted
+    } else {
+        let html = is_html(&page);
+        let mut extracted = if html {
+            text_of(&page.body, &page.final_url, options)
+        } else {
+            web_extract::plain(&page.body, page.content_type.contains("json") || page.content_type.contains("xml"))
         };
-        if run {
-            let done = script::render(&client, page, options).await?;
-            page = done.page;
-            script_notes = done.notes;
-            let after = text_of(&done.html, &page.final_url, options);
-            let (before, now) = (length(&extracted.blocks), length(&after.blocks));
-            if now < 600 {
-                let lower = done.html.to_ascii_lowercase();
-                if CHALLENGE.iter().any(|m| lower.contains(m)) {
-                    return Err(Failure::new(Status::CaptchaRequired, "the page is a challenge; it is not worked around"));
+        if html {
+            let verdict = check_content(&page.body, &extracted.blocks);
+            // A challenge is reported before any of its scripts could run.
+            if let Err(f) = &verdict {
+                if f.status == Status::CaptchaRequired {
+                    return Err(f.clone());
                 }
             }
-            if now.max(before) < 80 {
-                let status = if done.unsupported { Status::UnsupportedApi } else { Status::JsRequired };
-                return Err(Failure::new(status, format!("scripts ran and left no text; {}", script_notes.join("; "))));
-            }
-            // Scripts that leave less text than the HTML had are not an improvement.
-            if now >= before {
-                extracted = after;
+            let scripted = page.body.to_ascii_lowercase().contains("<script");
+            let run = match options.js {
+                Js::Off => false,
+                Js::On => scripted,
+                Js::Auto => scripted && (verdict.is_err() || length(&extracted.blocks) < LITTLE_TEXT),
+            };
+            if run {
+                let done = script::render(&client, page, options).await?;
+                page = done.page;
+                script_notes = done.notes;
+                let after = text_of(&done.html, &page.final_url, options);
+                let (before, now) = (length(&extracted.blocks), length(&after.blocks));
+                if now < 600 {
+                    let lower = done.html.to_ascii_lowercase();
+                    if CHALLENGE.iter().any(|m| lower.contains(m)) {
+                        return Err(Failure::new(Status::CaptchaRequired, "the page is a challenge; it is not worked around"));
+                    }
+                }
+                if now.max(before) < 80 {
+                    let status = if done.unsupported { Status::UnsupportedApi } else { Status::JsRequired };
+                    return Err(Failure::new(status, format!("scripts ran and left no text; {}", script_notes.join("; "))));
+                }
+                // Scripts that leave less text than the HTML had are not an improvement.
+                if now >= before {
+                    extracted = after;
+                } else {
+                    script_notes.push("text taken from the HTML as sent, which had more".into());
+                }
             } else {
-                script_notes.push("text taken from the HTML as sent, which had more".into());
+                verdict?;
             }
-        } else {
-            verdict?;
         }
-    }
+        extracted
+    };
 
     let mut notes = script_notes;
     if page.final_url != url {
@@ -351,6 +371,7 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
         notes,
         blocks: extracted.blocks,
         stale: false,
+        partial,
         id: None,
     };
     if !page.no_store {
@@ -392,6 +413,7 @@ async fn fetch_hn_algolia(client: &Client, url: &Url, options: &Options) -> Resu
         notes: vec![format!("{} results via hn.algolia.com public JSON API", blocks.len())],
         blocks,
         stale: false,
+        partial: false,
         id: None,
     };
     if !page.no_store {
@@ -406,6 +428,10 @@ fn text_of(html: &str, base: &Url, options: &Options) -> web_extract::Extracted 
     } else {
         web_extract::extract(html, base, options.links)
     }
+}
+
+fn is_pdf(page: &Page) -> bool {
+    page.content_type == "application/pdf"
 }
 
 fn is_html(page: &Page) -> bool {
@@ -450,6 +476,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
             notes: vec![note],
             blocks,
             stale: false,
+            partial: false,
             id: None,
         });
     }
@@ -569,6 +596,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
                 notes: vec!["the engine reports no results".into()],
                 blocks: Vec::new(),
                 stale: false,
+                partial: false,
                 id: None,
             }),
             Some(f) if !auto => Err(f),
@@ -617,6 +645,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         notes,
         blocks,
         stale: false,
+        partial: false,
         id: None,
     };
     document.id = save_snapshot(&document, Some(id), None, options);
