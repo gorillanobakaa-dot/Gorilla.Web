@@ -58,6 +58,8 @@ pub struct Page {
     /// Lower case, without parameters.
     pub content_type: String,
     pub body: String,
+    /// Raw response bytes kept for binary formats such as `application/pdf`.
+    pub raw_bytes: Vec<u8>,
     pub no_store: bool,
     pub retry_after: Option<u64>,
     pub etag: Option<String>,
@@ -284,6 +286,7 @@ impl Client {
                 final_url: url,
                 status,
                 body: String::new(),
+                raw_bytes: Vec::new(),
                 content_type,
                 no_store,
                 retry_after,
@@ -294,10 +297,12 @@ impl Client {
             });
         }
 
+        let maybe_pdf = content_type == "application/pdf"
+            || (status < 400 && (content_type.is_empty() || content_type == "application/octet-stream"));
         let textual = content_type.is_empty()
             || content_type.starts_with("text/")
             || ["json", "xml", "xhtml", "javascript"].iter().any(|k| content_type.contains(k));
-        if !textual && status < 400 {
+        if !textual && !maybe_pdf && status < 400 {
             return Err(Failure::new(
                 Status::UnsupportedContent,
                 format!("content type {content_type} is not read by this version"),
@@ -316,10 +321,26 @@ impl Client {
             bytes.extend_from_slice(&chunk);
         }
 
+        let is_pdf = content_type == "application/pdf"
+            || (maybe_pdf && bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-"));
+        if !textual && !is_pdf && status < 400 {
+            return Err(Failure::new(
+                Status::UnsupportedContent,
+                format!("content type {content_type} is not read by this version"),
+            ));
+        }
+
+        let (body, raw_bytes, content_type) = if is_pdf && status < 400 {
+            (String::new(), bytes, "application/pdf".to_string())
+        } else {
+            (decode(&bytes, &full_type), Vec::new(), content_type)
+        };
+
         Ok(Page {
             final_url: url,
             status,
-            body: decode(&bytes, &full_type),
+            body,
+            raw_bytes,
             content_type,
             no_store,
             retry_after,

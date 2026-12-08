@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use url::Url;
+use web_extract::pdf::{extract_pdf as parse_pdf, PdfError, PdfReport};
 
 use crate::{Limits, Report, Request, Script, Session};
 
@@ -47,6 +48,7 @@ enum Call {
     Navigation,
     Html,
     Report,
+    ExtractPdf { hex: String },
     Probe { file: PathBuf, new_file: PathBuf, address: String, program: PathBuf },
 }
 
@@ -96,6 +98,12 @@ fn serve() -> bool {
                 send(&mut out, &answer)
             }
             (Call::Probe { file, new_file, address, program }, _) => send(&mut out, &probe(file, new_file, &address, program)),
+            (Call::ExtractPdf { hex }, _) => {
+                let result = decode_hex(&hex)
+                    .ok_or_else(|| PdfError::Invalid("invalid hex payload in PDF worker".into()))
+                    .and_then(|bytes| parse_pdf(&bytes));
+                send(&mut out, &result)
+            }
             (_, None) => false,
             (Call::Initial, Some(s)) => send(&mut out, &s.initial_scripts()),
             (Call::Added, Some(s)) => send(&mut out, &s.added_scripts()),
@@ -305,6 +313,39 @@ impl Sandboxed {
         report.errors.extend(self.lost.clone());
         report
     }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Extracts text from PDF bytes inside the OS-restricted child process.
+pub fn extract_pdf(bytes: &[u8]) -> Result<Result<PdfReport, PdfError>, String> {
+    let mut child = Child::start(Duration::from_secs(30)).map_err(|e| format!("no restricted PDF process: {e}"))?;
+    child.call::<Result<PdfReport, PdfError>>(&Call::ExtractPdf { hex: encode_hex(bytes) })
 }
 
 /// Starts a child and asks it to do what it must not be able to do.

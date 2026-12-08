@@ -62,6 +62,8 @@ pub struct Header {
     pub notes: Vec<String>,
     /// True when the document is a stale cached copy (emits `STALE`).
     pub stale: bool,
+    /// True when extraction was partial (e.g. scanned or truncated PDF).
+    pub partial: bool,
 }
 
 #[derive(Serialize)]
@@ -89,7 +91,7 @@ fn render_block(block: &Block) -> String {
 fn render(header: &Header, blocks: &[Block], next: Option<&str>, json: bool) -> (String, usize) {
     let status = if header.stale {
         Status::Stale
-    } else if next.is_some() {
+    } else if header.partial || next.is_some() {
         Status::Partial
     } else {
         Status::Ok
@@ -234,7 +236,7 @@ mod tests {
     use super::*;
 
     fn header() -> Header {
-        Header { url: "https://example.com/".into(), title: "T \"q\"".into(), retrieved_at: "2026-01-01T00:00:00Z".into(), notes: vec![], stale: false }
+        Header { url: "https://example.com/".into(), title: "T \"q\"".into(), retrieved_at: "2026-12-08T00:00:00Z".into(), notes: vec![], stale: false, partial: false }
     }
 
     fn blocks() -> Vec<Block> {

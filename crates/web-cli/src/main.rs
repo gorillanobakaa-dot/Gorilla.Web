@@ -168,6 +168,7 @@ pub(crate) fn respond(command: &Command, document: &Document, start: Position) -
         retrieved_at: document.retrieved_at.clone(),
         notes,
         stale: document.stale,
+        partial: document.partial,
     };
     pack(&header, &document.blocks, start, command.max_tokens, command.json, |p| match &document.id {
         Some(id) => format!("{id}:{}", p.to_text()),

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+pdf-extract = "0.12.1"
 scraper = "0.29.0"
 serde = { version = "1.0.229", features = ["derive"] }
 url = "2.5.9"
