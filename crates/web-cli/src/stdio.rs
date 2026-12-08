@@ -363,7 +363,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 use std::io::Read as _;
                 let _ = stream.read(&mut [0u8; 4096]);
-                let filler = (0..12)
+                let filler = (0..18)
                     .map(|i| format!("<p>General background section {i} describing unrelated introductory topics and layout details.</p>"))
                     .collect::<String>();
                 let dup = "<p>Repeated disclaimer text that appears verbatim in multiple places on the page.</p>";
@@ -385,7 +385,7 @@ mod tests {
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let req = format!(
-            "{{\"id\":20,\"op\":\"fetch\",\"url\":\"http://{addr}/\",\"allow_private\":true,\"js\":\"off\",\"objective\":\"tokio::select token.cancelled()\",\"max_output_tokens\":450}}"
+            "{{\"id\":20,\"op\":\"fetch\",\"url\":\"http://{addr}/\",\"allow_private\":true,\"js\":\"off\",\"objective\":\"tokio::select token.cancelled()\",\"max_output_tokens\":600}}"
         );
         let raw = handle_line(&req, &rt);
         let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
