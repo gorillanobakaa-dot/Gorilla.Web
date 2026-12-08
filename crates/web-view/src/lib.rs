@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
-use web_core::{Block, Document, Form, Kind, Options};
+use web_core::{Block, Document, Form, ImageInfo, Kind, Options};
 use web_policy::{Failure, Status};
 
 /// Both languages of one message.
@@ -16,6 +16,10 @@ pub enum Action {
     Fetch(String),
     Search(String),
     Download(String),
+    ViewImage {
+        url: String,
+        alt: String,
+    },
     SubmitForm {
         action: String,
         method: String,
@@ -55,6 +59,8 @@ pub struct Page {
     pub links: Vec<String>,
     /// Extracted HTML forms on the page.
     pub forms: Vec<Form>,
+    /// Extracted HTML images on the page.
+    pub images: Vec<ImageInfo>,
     /// The first line shown.
     pub top: usize,
     /// What loads this page once more.
@@ -88,7 +94,7 @@ pub fn page(document: Document, again: Action) -> Page {
     for note in document.notes {
         blocks.push(block(Kind::Quote, note));
     }
-    Page { title: document.title, address: document.url, blocks, links, forms: document.forms, top: 0, again: Some(again) }
+    Page { title: document.title, address: document.url, blocks, links, forms: document.forms, images: document.images, top: 0, again: Some(again) }
 }
 
 pub fn looks_like_address(text: &str) -> bool {
@@ -167,6 +173,12 @@ pub fn open_outside(address: &str) -> io::Result<()> {
 pub enum Done {
     Page(Box<Page>),
     Saved(String),
+    Image {
+        url: String,
+        alt: String,
+        bytes: Vec<u8>,
+        content_type: String,
+    },
 }
 
 /// What the program does for one action, on a thread of its own so that the keys keep working.
@@ -185,6 +197,10 @@ fn work(action: Action, provider: &str, limit: usize, options: &Options) -> Resu
             let path = free_path(&downloads(), &file_name(address));
             let done = runtime.block_on(web_core::download(address, &path, options))?;
             return Ok(Done::Saved(format!("{} ({} bytes)", path.display(), done.bytes)));
+        }
+        Action::ViewImage { url, alt } => {
+            let (bytes, content_type) = runtime.block_on(web_core::fetch_image(url, options))?;
+            return Ok(Done::Image { url: url.clone(), alt: alt.clone(), bytes, content_type });
         }
         _ => return Err(Failure::new(Status::InvalidRequest, "nothing to load")),
     };
@@ -244,5 +260,5 @@ pub fn failure_page(failure: &Failure, action: Option<Action>, romanian: bool) -
         _ => String::new(),
     };
     let title = say(("Nu s-a deschis", "Not opened")).to_string();
-    Page { title, address, blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: action }
+    Page { title, address, blocks, links: Vec::new(), forms: Vec::new(), images: Vec::new(), top: 0, again: action }
 }

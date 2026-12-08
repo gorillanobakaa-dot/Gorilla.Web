@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use url::Url;
 pub use web_cache::{CacheStats, CookieStats};
-pub use web_extract::{Block, Form, FormField, Kind, LINK_START};
+pub use web_extract::{Block, Form, FormField, ImageInfo, Kind, LINK_START};
 use web_net::{Client, Limits, Page};
 pub use web_net::DEFAULT_USER_AGENT;
 use web_policy::{Failure, Policy, Status};
@@ -134,6 +134,9 @@ pub struct Document {
     /// Forms extracted from HTML pages (for human TUI/window or authorized form submission).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forms: Vec<Form>,
+    /// Images extracted from HTML pages (for human TUI/window display).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInfo>,
     /// True when this document is a stale cached copy (emits `STALE`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub stale: bool,
@@ -461,6 +464,7 @@ async fn finish_page(
         notes,
         blocks: extracted.blocks,
         forms: extracted.forms,
+        images: extracted.images,
         stale: false,
         partial,
         id: None,
@@ -504,6 +508,7 @@ async fn fetch_hn_algolia(client: &Client, url: &Url, options: &Options) -> Resu
         notes: vec![format!("{} results via hn.algolia.com public JSON API", blocks.len())],
         blocks,
         forms: Vec::new(),
+        images: Vec::new(),
         stale: false,
         partial: false,
         id: None,
@@ -568,6 +573,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
             notes: vec![note],
             blocks,
             forms: Vec::new(),
+            images: Vec::new(),
             stale: false,
             partial: false,
             id: None,
@@ -689,6 +695,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
                 notes: vec!["the engine reports no results".into()],
                 blocks: Vec::new(),
                 forms: Vec::new(),
+                images: Vec::new(),
                 stale: false,
                 partial: false,
                 id: None,
@@ -739,12 +746,30 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         notes,
         blocks,
         forms: Vec::new(),
+        images: Vec::new(),
         stale: false,
         partial: false,
         id: None,
     };
     document.id = save_snapshot(&document, Some(id), None, options);
     Ok(document)
+}
+
+/// Fetches raw image bytes through the same SSRF policy, timeout, and size limits (max 4 MiB).
+pub async fn fetch_image(url: &str, options: &Options) -> Result<(Vec<u8>, String), Failure> {
+    if options.offline {
+        return Err(Failure::new(Status::OfflineMiss, "offline mode: image not fetched"));
+    }
+    let parsed = Url::parse(url).map_err(|e| Failure::new(Status::InvalidRequest, format!("invalid image URL: {e}")))?;
+    let policy = Policy { allow_private: options.allow_private };
+    policy.check_url(&parsed)?;
+    let client = client(options)?;
+    let cookie_header = if options.cookies {
+        open_cache().and_then(|c| c.cookie_header(&parsed))
+    } else {
+        None
+    };
+    client.get_image(&parsed, cookie_header.as_deref()).await
 }
 
 /// A saved document by its name. Nothing is downloaded.

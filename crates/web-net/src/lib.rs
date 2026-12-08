@@ -174,6 +174,44 @@ impl Client {
             .unwrap_or_else(|_| Err(self.late()))
     }
 
+    /// Fetches an image through the same SSRF policy and byte/time limits.
+    pub async fn get_image(&self, url: &Url, cookie_header: Option<&str>) -> Result<(Vec<u8>, String), Failure> {
+        tokio::time::timeout(self.limits.deadline, self.fetch_image_inner(url, cookie_header))
+            .await
+            .unwrap_or_else(|_| Err(self.late()))
+    }
+
+    async fn fetch_image_inner(&self, first: &Url, cookie_header: Option<&str>) -> Result<(Vec<u8>, String), Failure> {
+        let (_url, mut response, _set_cookies) = self.open(first, true, None, None, None, cookie_header).await?;
+        let status = response.status().as_u16();
+        if status >= 400 {
+            return Err(Failure::new(Status::HttpError, format!("image HTTP {status}")));
+        }
+        let full_type = header_text(&response, header::CONTENT_TYPE);
+        let content_type = full_type.split(';').next().unwrap_or("").trim().to_string();
+        if !content_type.is_empty()
+            && !content_type.starts_with("image/")
+            && content_type != "application/octet-stream"
+        {
+            return Err(Failure::new(
+                Status::UnsupportedContent,
+                format!("content type {content_type} is not an image"),
+            ));
+        }
+        let cap = self.limits.max_bytes.min(4 * 1024 * 1024);
+        if response.content_length().is_some_and(|n| n > cap as u64) {
+            return Err(self.too_big());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(describe)? {
+            if chunk.len() > cap - bytes.len() {
+                return Err(self.too_big());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((bytes, content_type))
+    }
+
     /// Streams a file to `path`, which must not exist yet. The bytes are stored as sent and
     /// are never opened or run. A failed download leaves no file behind.
     pub async fn download(&self, url: &Url, path: &Path) -> Result<Download, Failure> {
