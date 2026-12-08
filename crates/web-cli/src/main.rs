@@ -7,6 +7,7 @@ use web_budget::{pack, Header, Position};
 use web_core::{Document, Js, NetLimits, Options, DEFAULT_PROVIDER, DEFAULT_USER_AGENT, PROVIDERS};
 use web_policy::{Failure, Status};
 
+mod stdio;
 mod view;
 
 const HELP: &str = "gorilla-web: fetch and search for coding agents, and a view for people
@@ -18,6 +19,7 @@ const HELP: &str = "gorilla-web: fetch and search for coding agents, and a view 
   gorilla-web more CURSOR      the rest of a long response (no download)
   gorilla-web download URL --output FILE
                                save a file, print its SHA-256 (never overwrites or runs it)
+  gorilla-web agent --stdio    JSONL request/response protocol over stdin/stdout
   gorilla-web sandbox-check    try what the process for page scripts must not be able to do
   gorilla-web --version
 
@@ -44,13 +46,14 @@ Environment: GORILLA_WEB_USER_AGENT, GORILLA_WEB_PROVIDER, GORILLA_WEB_CACHE,
 GORILLA_WEB_LANG (open: en or ro; default en)
 ";
 
-struct Command {
+pub(crate) struct Command {
     verb: String,
     words: Vec<String>,
     provider: String,
     limit: usize,
     max_tokens: usize,
     json: bool,
+    stdio: bool,
     /// Where to start in a page that could not be saved.
     from: Option<String>,
     output: Option<std::path::PathBuf>,
@@ -67,6 +70,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
         limit: 8,
         max_tokens: 2000,
         json: false,
+        stdio: false,
         from: None,
         output: None,
         options: Options {
@@ -93,6 +97,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
         let options = &mut command.options;
         match arg.as_str() {
             "--json" => command.json = true,
+            "--stdio" => command.stdio = true,
             "--links" => options.links = true,
             "--allow-private" => options.allow_private = true,
             "--third-party" => options.third_party = true,
@@ -136,12 +141,12 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
     Ok(command)
 }
 
-fn position(text: &str) -> Result<Position, Failure> {
+pub(crate) fn position(text: &str) -> Result<Position, Failure> {
     Position::parse(text).ok_or_else(|| Failure::new(Status::InvalidRequest, "not a position"))
 }
 
 /// The part of a document that fits the token limit, as text or JSON.
-fn respond(command: &Command, document: &Document, start: Position) -> Result<String, Failure> {
+pub(crate) fn respond(command: &Command, document: &Document, start: Position) -> Result<String, Failure> {
     let mut notes = document.notes.clone();
     if document.id.is_none() && !document.blocks.is_empty() {
         notes.push("not saved: for the rest, repeat the command with --from <next>".into());
@@ -159,7 +164,7 @@ fn respond(command: &Command, document: &Document, start: Position) -> Result<St
 }
 
 /// A new document, starting where `--from` says.
-fn first(command: &Command, document: Document) -> Result<String, Failure> {
+pub(crate) fn first(command: &Command, document: Document) -> Result<String, Failure> {
     let start = match &command.from {
         Some(text) => position(text.rsplit(':').next().unwrap_or(text))?,
         None => Position::default(),
@@ -183,6 +188,8 @@ fn run(command: &Command) -> Result<String, Failure> {
         "" | "help" | "--help" => Ok(HELP.to_string()),
         "version" | "--version" => Ok(format!("gorilla-web {}\n", env!("CARGO_PKG_VERSION"))),
         "sandbox-check" => sandbox_check(),
+        "agent" if command.stdio && command.words.is_empty() => stdio::run_stdio().map(|()| String::new()),
+        "agent" => Err(Failure::new(Status::InvalidRequest, "agent takes --stdio with no extra arguments")),
         "fetch" if command.words.len() == 1 => first(command, runtime()?.block_on(web_core::fetch(&words, &command.options))?),
         "fetch" => Err(Failure::new(Status::InvalidRequest, "fetch takes exactly one URL")),
         "download" => {
@@ -233,7 +240,7 @@ fn sandbox_check() -> Result<String, Failure> {
 }
 
 /// Short by construction: an error must not flood the caller's context.
-fn describe(failure: &Failure, json: bool) -> String {
+pub(crate) fn describe(failure: &Failure, json: bool) -> String {
     let mut detail = failure.detail.clone();
     if let Some((cut, _)) = detail.char_indices().nth(300) {
         detail.truncate(cut);

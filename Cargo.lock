@@ -4245,6 +4245,7 @@ name = "web-cli"
 version = "0.1.5"
 dependencies = [
  "crossterm",
+ "serde",
  "serde_json",
  "tokio",
  "unicode-width",
