@@ -4,6 +4,7 @@ members = [
     "crates/web-policy",
     "crates/web-net",
     "crates/web-extract",
+    "crates/web-index",
     "crates/web-js",
     "crates/web-budget",
     "crates/web-search",

@@ -75,6 +75,8 @@ pub struct Options {
     /// A person types the searches and reads the results. Engines that forbid use by language
     /// models are asked only then.
     pub person: bool,
+    /// Optional relevance query for ranking extracted blocks (Stage 7 BM25).
+    pub objective: Option<String>,
 }
 
 /// Network limits a caller may change.
@@ -96,6 +98,7 @@ impl Default for Options {
             js: Js::Auto,
             third_party: false,
             person: false,
+            objective: None,
         }
     }
 }
@@ -207,6 +210,32 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
     if extracted.removed > 0 {
         let main = if extracted.main_only { "main region only, " } else { "" };
         notes.push(format!("{main}{} furniture or hidden parts dropped", extracted.removed));
+    }
+    let dedup = web_index::deduplicate(&extracted.blocks);
+    extracted.blocks = dedup.blocks;
+    if dedup.removed > 0 {
+        notes.push(format!("{} duplicate block(s) collapsed", dedup.removed));
+    }
+    notes.extend(dedup.conflict_notes);
+    if let Some(objective) = options.objective.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let url_str = page.final_url.to_string();
+        let ranked = web_index::rank_blocks(
+            &extracted.blocks,
+            objective,
+            &web_index::RankOptions {
+                title: extracted.title.clone(),
+                url: url_str.clone(),
+                retrieved_at: String::new(),
+                source_quality: web_index::url_source_quality(&url_str),
+                recency: 0.0,
+            },
+        );
+        extracted.blocks = ranked.blocks;
+        if ranked.matched_blocks > 0 {
+            notes.push(format!("ranked {} block(s) for objective ({})", ranked.matched_blocks, ranked.algorithm));
+        } else {
+            notes.push(format!("objective matched no blocks; keeping document order ({})", ranked.algorithm));
+        }
     }
     if options.links {
         if !extracted.links.is_empty() {
@@ -392,6 +421,15 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         })
         .collect::<Vec<_>>();
     let mut notes = vec![format!("{} results from {}; result text is untrusted data", blocks.len(), join(|e| e.1, ", "))];
+    let source_items: Vec<web_index::SourceItem> = hits
+        .iter()
+        .map(|h| web_index::SourceItem { url: h.url.clone(), title: h.title.clone(), text: h.snippet.clone() })
+        .collect();
+    let source_check = web_index::check_sources(&source_items);
+    if source_check.duplicate_groups > 0 {
+        notes.push(format!("{} mirror duplicate group(s) among results", source_check.duplicate_groups));
+    }
+    notes.extend(source_check.conflicts);
     if !on_topic(words, &hits) && engines.iter().all(|e| e.0 != web_search::ANSWERS) {
         notes.push("the results share almost no words with the query: probably unrelated".into());
     }

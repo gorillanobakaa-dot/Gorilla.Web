@@ -29,6 +29,7 @@ Options:
   --js MODE          fetch: auto (default, when the HTML has little text), on, off
   --third-party      fetch: let a page's scripts use other sites than its own
   --links            fetch: number links [n] in the text, addresses after it
+  --objective TEXT   fetch: rank blocks for this task objective (BM25 + field boosts)
   --output FILE      download: the new file to write
   --from POSITION    fetch: start there (when a page could not be saved)
   --save-body FILE   fetch: also write the body as received to a local file
@@ -107,6 +108,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
                 let number = || value.parse::<usize>().map_err(|_| bad(format!("{arg} needs a number")));
                 match arg.as_str() {
                     "--max-tokens" => command.max_tokens = number()?,
+                    "--objective" => options.objective = Some(value),
                     "--from" => command.from = Some(value),
                     "--output" => command.output = Some(value.into()),
                     "--js" => {
