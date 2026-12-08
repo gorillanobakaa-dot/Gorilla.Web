@@ -51,6 +51,19 @@ pub struct Form {
     pub fields: Vec<FormField>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInfo {
+    /// 1-based index on the page.
+    pub id: usize,
+    pub src: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Extracted {
     pub title: String,
@@ -58,6 +71,8 @@ pub struct Extracted {
     pub links: Vec<Block>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forms: Vec<Form>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInfo>,
     /// Subtrees dropped as furniture or hidden content.
     pub removed: usize,
     /// True when only the page's main region was read.
@@ -286,6 +301,7 @@ impl Walker {
         match value.name() {
             "br" => out.push(' '),
             "img" => {
+                self.collect_image(element);
                 if let Some(alt) = value.attr("alt").map(squeeze).filter(|a| !a.is_empty()) {
                     out.push_str(&format!("[image: {alt}]"));
                 }
@@ -332,6 +348,35 @@ impl Walker {
         let number = self.out.links.len() + 1;
         self.out.links.push(Block { kind: Kind::Link, text: format!("[{number}{suffix}"), lang: String::new() });
         Some(number)
+    }
+
+    fn collect_image(&mut self, img: ElementRef) {
+        if self.out.images.len() >= 24 {
+            return;
+        }
+        let val = img.value();
+        let src_raw = val.attr("src").or_else(|| val.attr("data-src")).map(str::trim).unwrap_or("");
+        if src_raw.is_empty() {
+            return;
+        }
+        let Ok(url) = self.base.join(src_raw) else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let width = val.attr("width").and_then(|s| s.trim().trim_end_matches("px").parse::<u32>().ok());
+        let height = val.attr("height").and_then(|s| s.trim().trim_end_matches("px").parse::<u32>().ok());
+        if width.is_some_and(|w| w <= 2) || height.is_some_and(|h| h <= 2) {
+            return;
+        }
+        let src = url.to_string();
+        if self.out.images.iter().any(|existing| existing.src == src) {
+            return;
+        }
+        let alt = val.attr("alt").map(squeeze).unwrap_or_default();
+        let id = self.out.images.len() + 1;
+        self.out.images.push(ImageInfo { id, src, alt, width, height });
     }
 
     fn collect_form(&mut self, form: ElementRef) {
@@ -651,5 +696,26 @@ mod tests {
         assert_eq!(page.forms[1].fields[2].kind, "select");
         assert_eq!(page.forms[1].fields[2].value, "editor");
         assert_eq!(page.forms[1].fields[2].options, ["reader", "editor"]);
+    }
+
+    #[test]
+    fn extracts_images_skips_trackers_and_non_http() {
+        let html = r#"<body>
+            <img src="/img/logo.png" alt="Site logo" width="200" height="80">
+            <img src="/img/logo.png" alt="Duplicate">
+            <img src="https://cdn.example.com/pixel.gif" width="1" height="1" alt="tracker">
+            <img src="data:image/png;base64,AAAA" alt="inline">
+            <img src="https://cdn.example.com/photo.jpg" alt="Mountain view">
+        </body>"#;
+        let page = run(html);
+        assert_eq!(page.images.len(), 2);
+        assert_eq!(page.images[0].id, 1);
+        assert_eq!(page.images[0].src, "https://example.com/img/logo.png");
+        assert_eq!(page.images[0].alt, "Site logo");
+        assert_eq!(page.images[0].width, Some(200));
+        assert_eq!(page.images[0].height, Some(80));
+        assert_eq!(page.images[1].id, 2);
+        assert_eq!(page.images[1].src, "https://cdn.example.com/photo.jpg");
+        assert_eq!(page.images[1].alt, "Mountain view");
     }
 }

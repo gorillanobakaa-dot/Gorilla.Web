@@ -10,7 +10,7 @@ use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetFor
 use crossterm::terminal::{self, ClearType};
 use crossterm::{cursor, execute, queue};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use web_core::{Block, Form, Kind, Options};
+use web_core::{Block, Form, ImageInfo, Kind, Options};
 use web_policy::{Failure, Status};
 use web_view::{
     block, clean, failure_page, looks_like_address, open_outside, outside_address, page, romanian, Action, Done, Page, Words,
@@ -34,6 +34,7 @@ const HELP: &[Words] = &[
     ("- ?cuvinte: caută pe web chiar dacă arată ca o adresă", "- ?words: search the web even if it looks like an address"),
     ("- b: deschide pagina sau căutarea în browserul tău obișnuit", "- b: open the page or the search in your usual browser"),
     ("- f1 cheie=valoare: trimite formularul 1 (de ex. f1 q=rust)", "- f1 key=value: submit form 1 (for example f1 q=rust)"),
+    ("- i1: arată imaginea 1 ca previzualizare text în terminal", "- i1: show image 1 as text preview in the terminal"),
     ("- cookies: pornește/oprește cookie-urile locale (oprite implicit); cookies clear: le șterge", "- cookies: toggle local cookies (off by default); cookies clear: erase them"),
     ("- q: ieșire (sau Ctrl+C)", "- q: leave (or Ctrl+C)"),
     ("# Taste", "# Keys"),
@@ -42,8 +43,8 @@ const HELP: &[Words] = &[
     ("- Esc: șterge ce ai scris sau oprește încărcarea", "- Esc: clear the line or stop loading"),
     ("- F5: încarcă din nou; F1: acest ajutor", "- F5: load again; F1: this help"),
     (
-        "Pagina apare ca text, fără imagini. Motoarele de căutare întrebate văd cuvintele tale și adresa calculatorului.",
-        "A page is shown as text, without pictures. The search engines asked see your words and this computer's address.",
+        "Imaginile se încarcă doar la cerere (i1, i2...). Motoarele de căutare întrebate văd cuvintele tale și adresa calculatorului.",
+        "Pictures are loaded only on demand (i1, i2...). The search engines asked see your words and this computer's address.",
     ),
 ];
 
@@ -175,12 +176,39 @@ fn parse_form_command(line: &str, forms: &[Form], say: &dyn Fn(Words) -> &'stati
     Some(Action::SubmitForm { action: form.action.clone(), method: form.method.clone(), fields })
 }
 
+/// Decodes image bytes into a grayscale Unicode block preview sized for `max_cols`.
+fn render_image_preview(bytes: &[u8], max_cols: usize) -> Result<(u32, u32, String), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("cannot decode image: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err("image has zero dimensions".into());
+    }
+    let cols = max_cols.clamp(16, 72) as u32;
+    // Terminal characters are roughly twice as tall as they are wide.
+    let rows = ((h as f32 / w as f32) * (cols as f32) * 0.5).round().clamp(4.0, 32.0) as u32;
+    let gray = img.resize_exact(cols, rows, image::imageops::FilterType::Triangle).to_luma8();
+    const SHADES: &[char] = &[' ', '░', '▒', '▓', '█'];
+    let mut out = String::with_capacity(((cols + 1) * rows) as usize);
+    for y in 0..rows {
+        if y > 0 {
+            out.push('\n');
+        }
+        for x in 0..cols {
+            let luma = gray.get_pixel(x, y).0[0] as usize;
+            let idx = (luma * (SHADES.len() - 1)) / 255;
+            out.push(SHADES[idx]);
+        }
+    }
+    Ok((w, h, out))
+}
+
 /// What a typed line asks for.
-fn understand(line: &str, links: &[String], forms: &[Form], say: &dyn Fn(Words) -> &'static str) -> Action {
+fn understand(line: &str, links: &[String], forms: &[Form], images: &[ImageInfo], say: &dyn Fn(Words) -> &'static str) -> Action {
     let line = line.trim();
     let link = |digits: &str| digits.parse::<usize>().ok().and_then(|n| links.get(n.checked_sub(1)?)).cloned();
     let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     let missing = || Action::Tell(say(("Pagina nu are un link cu numărul acesta.", "The page has no link with that number.")).to_string());
+    let missing_img = || Action::Tell(say(("Pagina nu are o imagine cu numărul acesta.", "The page has no image with that number.")).to_string());
     if line == "q" {
         Action::Quit
     } else if line == "b" {
@@ -197,6 +225,13 @@ fn understand(line: &str, links: &[String], forms: &[Form], say: &dyn Fn(Words) 
         link(line).map(Action::Fetch).unwrap_or_else(missing)
     } else if let Some(digits) = line.strip_prefix('d').filter(|d| number(d)) {
         link(digits).map(Action::Download).unwrap_or_else(missing)
+    } else if let Some(digits) = line.strip_prefix('i').filter(|d| number(d)) {
+        digits
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| images.get(n.checked_sub(1)?))
+            .map(|img| Action::ViewImage { url: img.src.clone(), alt: img.alt.clone() })
+            .unwrap_or_else(missing_img)
     } else if looks_like_address(line) {
         Action::Fetch(if line.contains("://") { line.to_string() } else { format!("https://{line}") })
     } else {
@@ -227,7 +262,7 @@ impl View {
             provider: provider.to_string(),
             limit,
             options: Options { links: true, person: true, ..options.clone() },
-            page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), top: 0, again: None },
+            page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), images: Vec::new(), top: 0, again: None },
             back: Vec::new(),
             forward: Vec::new(),
             lines: Vec::new(),
@@ -264,7 +299,7 @@ impl View {
                 }
                 all
             });
-        Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: None }
+        Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), forms: Vec::new(), images: Vec::new(), top: 0, again: None }
     }
 
     /// Lines of the page that are on the screen: one is the title, two are below.
@@ -287,6 +322,13 @@ impl View {
                     Kind::Quote,
                     format!("[form {}] {} {}  —  {}", form.id, form.method, form.action, names.join(", ")),
                 ));
+            }
+        }
+        if !self.page.images.is_empty() {
+            blocks.push(block(Kind::Heading, self.say(("## Imagini (scrie i1, i2... pentru previzualizare)", "## Images (type i1, i2... to preview)"))));
+            for img in &self.page.images {
+                let label = if img.alt.is_empty() { img.src.as_str() } else { img.alt.as_str() };
+                blocks.push(block(Kind::Quote, format!("[i{}] {}  —  {}", img.id, label, img.src)));
             }
         }
         self.lines = lay_out(&blocks, self.size.0.saturating_sub(1).min(WIDEST));
@@ -383,6 +425,33 @@ impl View {
         match result {
             Ok(Done::Page(page)) => self.show(*page),
             Ok(Done::Saved(what)) => self.message = format!("{} {what}", self.say(("Salvat:", "Saved:"))),
+            Ok(Done::Image { url, alt, bytes, content_type }) => {
+                let cols = self.size.0.saturating_sub(4).min(WIDEST);
+                match render_image_preview(&bytes, cols) {
+                    Ok((w, h, art)) => {
+                        let title = if alt.is_empty() {
+                            format!("Image ({w}x{h})")
+                        } else {
+                            format!("{alt} ({w}x{h})")
+                        };
+                        let blocks = vec![
+                            block(Kind::Quote, format!("{w}x{h} {content_type} ({} bytes) — {url}", bytes.len())),
+                            block(Kind::Code, art),
+                        ];
+                        self.show(Page {
+                            title,
+                            address: url,
+                            blocks,
+                            links: Vec::new(),
+                            forms: Vec::new(),
+                            images: Vec::new(),
+                            top: 0,
+                            again: action,
+                        });
+                    }
+                    Err(e) => self.message = e,
+                }
+            }
             Err(failure) => {
                 let page = failure_page(&failure, action, self.romanian);
                 self.show(page);
@@ -446,7 +515,7 @@ impl View {
                     return true;
                 }
                 let romanian = self.romanian;
-                let action = understand(&line, &self.page.links, &self.page.forms, &move |w: Words| if romanian { w.0 } else { w.1 });
+                let action = understand(&line, &self.page.links, &self.page.forms, &self.page.images, &move |w: Words| if romanian { w.0 } else { w.1 });
                 return self.act(action);
             }
             _ => {}
@@ -577,7 +646,7 @@ fn show(line: &str, provider: &str, limit: usize, options: &Options) -> io::Resu
     let size = || terminal::size().map(|(w, h)| (w as usize, h as usize));
     let mut view = View::new(romanian(), provider, limit, options, size()?);
     if !line.trim().is_empty() {
-        let action = understand(line, &[], &[], &|w: Words| w.1);
+        let action = understand(line, &[], &[], &[], &|w: Words| w.1);
         if !view.act(action) {
             return Ok(());
         }
@@ -626,7 +695,7 @@ mod tests {
 
     fn long_page(name: &str) -> Page {
         let blocks = (0..30).map(|n| block(Kind::Text, format!("{name} line {n}"))).collect();
-        Page { title: name.into(), address: format!("https://{name}.example/"), blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: None }
+        Page { title: name.into(), address: format!("https://{name}.example/"), blocks, links: Vec::new(), forms: Vec::new(), images: Vec::new(), top: 0, again: None }
     }
 
     #[test]
@@ -666,7 +735,7 @@ mod tests {
     #[test]
     fn a_typed_line_is_understood() {
         let links = vec!["https://a.example/".to_string(), "https://b.example/f.zip".to_string()];
-        let ask = |line: &str| understand(line, &links, &[], &english);
+        let ask = |line: &str| understand(line, &links, &[], &[], &english);
         assert_eq!(ask("2"), Action::Fetch(links[1].clone()));
         assert_eq!(ask("d2"), Action::Download(links[1].clone()));
         assert!(matches!(ask("3"), Action::Tell(_)));
@@ -693,6 +762,7 @@ mod tests {
             notes: vec!["n".into()],
             blocks,
             forms: Vec::new(),
+            images: Vec::new(),
             id: None,
             stale: false,
             partial: false,
@@ -776,5 +846,33 @@ mod tests {
         std::fs::write(folder.join("a.zip"), "").unwrap();
         assert_eq!(free_path(&folder, "a.zip"), folder.join("a (2).zip"));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn image_preview_and_i_command_work() {
+        let images = vec![ImageInfo {
+            id: 1,
+            src: "https://a.example/pic.png".into(),
+            alt: "Sample".into(),
+            width: Some(4),
+            height: Some(4),
+        }];
+        let english = |w: Words| w.1;
+        assert_eq!(
+            understand("i1", &[], &[], &images, &english),
+            Action::ViewImage { url: "https://a.example/pic.png".into(), alt: "Sample".into() }
+        );
+        assert!(matches!(understand("i2", &[], &[], &images, &english), Action::Tell(_)));
+
+        // Encode a small 4x4 PNG in memory and verify render_image_preview decodes it.
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let img = image::RgbaImage::from_fn(4, 4, |x, y| {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            image::Rgba([v, v, v, 255])
+        });
+        image::DynamicImage::ImageRgba8(img).write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let (w, h, art) = render_image_preview(&buf.into_inner(), 20).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert!(!art.trim().is_empty());
     }
 }

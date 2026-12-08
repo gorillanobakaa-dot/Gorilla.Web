@@ -2,6 +2,7 @@
 //! forward, reload, and the page as text with its links. It uses the same engine as `gorilla-web`.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -30,7 +31,7 @@ const HELP: &[(Words, Words)] = &[
         ("", ""),
     ),
     (
-        ("Pagina apare ca text, fără imagini. Motoarele de căutare întrebate văd cuvintele tale și adresa calculatorului.", "A page is shown as text, without pictures. The search engines asked see your words and this computer's address."),
+        ("Imaginile se încarcă doar la cerere (click pe butonul fiecărei imagini). Motoarele de căutare întrebate văd cuvintele tale și adresa calculatorului.", "Pictures are loaded only on demand (click each picture's button). The search engines asked see your words and this computer's address."),
         ("", ""),
     ),
 ];
@@ -70,6 +71,25 @@ fn parts(line: &str, links: usize) -> Vec<Part> {
     out
 }
 
+/// Decodes raw image bytes into an `egui::ColorImage`, downscaling oversized pictures to fit `WIDEST`.
+fn decode_color_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("cannot decode picture: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err("picture has zero dimensions".into());
+    }
+    let max_w = WIDEST as u32;
+    let max_h = 1200u32;
+    let img = if w > max_w || h > max_h {
+        img.resize(max_w, max_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
 struct Shown {
     page: Page,
     /// Gives each page its own scroll position.
@@ -93,6 +113,10 @@ struct App {
     frames: u64,
     /// Editable field values parallel to `shown.page.forms`.
     form_values: Vec<Vec<String>>,
+    /// Decoded pictures cached by source URL for this session.
+    loaded_images: HashMap<String, egui::TextureHandle>,
+    /// Decode errors per image URL.
+    image_errors: HashMap<String, String>,
 }
 
 impl App {
@@ -100,7 +124,7 @@ impl App {
         let mut app = App {
             romanian,
             options: Options { links: true, mark_links: true, person: true, ..Options::default() },
-            shown: Shown { page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), top: 0, again: None }, serial: 0 },
+            shown: Shown { page: Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), images: Vec::new(), top: 0, again: None }, serial: 0 },
             back: Vec::new(),
             forward: Vec::new(),
             pages: 0,
@@ -112,9 +136,11 @@ impl App {
             smoke,
             frames: 0,
             form_values: Vec::new(),
+            loaded_images: HashMap::new(),
+            image_errors: HashMap::new(),
         };
         let blocks = HELP.iter().map(|(words, _)| block(Kind::Text, app.say(*words))).collect();
-        app.shown.page = Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: None };
+        app.shown.page = Page { title: "Gorilla.Web".into(), address: String::new(), blocks, links: Vec::new(), forms: Vec::new(), images: Vec::new(), top: 0, again: None };
         app
     }
 
@@ -183,7 +209,7 @@ impl App {
     }
 
     /// Takes the answer of the loading thread, if there is one. True when one came.
-    fn arrived(&mut self) -> bool {
+    fn arrived(&mut self, context: &egui::Context) -> bool {
         let Some((receive, _)) = &self.loading else { return false };
         let result = match receive.try_recv() {
             Ok(result) => result,
@@ -194,6 +220,18 @@ impl App {
         match result {
             Ok(Done::Page(page)) => self.show_page(*page),
             Ok(Done::Saved(what)) => self.message = format!("{} {what}", self.say(("Salvat:", "Saved:"))),
+            Ok(Done::Image { url, alt: _, bytes, content_type: _ }) => {
+                match decode_color_image(&bytes) {
+                    Ok(color) => {
+                        let tex = context.load_texture(&url, color, egui::TextureOptions::LINEAR);
+                        self.image_errors.remove(&url);
+                        self.loaded_images.insert(url, tex);
+                    }
+                    Err(e) => {
+                        self.image_errors.insert(url, e);
+                    }
+                }
+            }
             Err(failure) => {
                 let page = failure_page(&failure, action, self.romanian);
                 self.show_page(page);
@@ -383,7 +421,7 @@ impl App {
 
     fn show(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
-        self.arrived();
+        self.arrived(&context);
         self.keys(&context);
         egui::Panel::top("bar").show(ui, |ui| self.bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
@@ -391,7 +429,7 @@ impl App {
         let before = std::mem::take(&mut self.hovered);
         let mut chosen = None;
         // The page is taken out while it is drawn, so that drawing can change the rest.
-        let empty = Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), top: 0, again: None };
+        let empty = Page { title: String::new(), address: String::new(), blocks: Vec::new(), links: Vec::new(), forms: Vec::new(), images: Vec::new(), top: 0, again: None };
         let page = std::mem::replace(&mut self.shown.page, empty);
         let serial = self.shown.serial;
         egui::CentralPanel::default_margins().show(ui, |ui| {
@@ -406,6 +444,45 @@ impl App {
                 let mut result = 0;
                 for b in &page.blocks {
                     self.one_block(ui, b, &page, &mut result, &mut chosen);
+                }
+                if !page.images.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(self.say(("Imagini", "Pictures"))).size(17.0).strong());
+                    for img in &page.images {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            let label = if img.alt.is_empty() { clean(&img.src) } else { clean(&img.alt) };
+                            if let Some(tex) = self.loaded_images.get(&img.src) {
+                                let size = tex.resolution_vec2();
+                                let max_w = ui.available_width().min(WIDEST);
+                                let draw_size = if size.x > max_w && size.x > 0.0 {
+                                    egui::vec2(max_w, size.y * (max_w / size.x))
+                                } else {
+                                    size
+                                };
+                                ui.image(egui::load::SizedTexture::new(tex.id(), draw_size));
+                                if !img.alt.is_empty() {
+                                    ui.label(RichText::new(label).weak().small());
+                                }
+                            } else {
+                                let btn_text = format!(
+                                    "[i{}] {}: {}",
+                                    img.id,
+                                    self.say(("Încarcă imaginea", "Load picture")),
+                                    label
+                                );
+                                if ui.button(btn_text).clicked() {
+                                    chosen = Some(Action::ViewImage {
+                                        url: img.src.clone(),
+                                        alt: img.alt.clone(),
+                                    });
+                                }
+                                if let Some(err) = self.image_errors.get(&img.src) {
+                                    ui.label(RichText::new(clean(err)).weak().small());
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
                 }
                 if !page.forms.is_empty() {
                     ui.add_space(8.0);
@@ -613,7 +690,12 @@ mod tests {
             block(Kind::Quote, "> quote"),
             block(Kind::Link, "1. Result [a.example]\nhttps://a.example/\ntext"),
         ];
-        app.show_page(Page { title: "T".into(), address: "https://a.example/".into(), blocks, links: vec!["https://a.example/".into()], forms: Vec::new(), top: 0, again: None });
+        app.show_page(Page { title: "T".into(), address: "https://a.example/".into(), blocks, links: vec!["https://a.example/".into()], forms: Vec::new(), images: Vec::new(), top: 0, again: None });
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let img = image::RgbaImage::from_fn(8, 6, |_, _| image::Rgba([120, 180, 240, 255]));
+        image::DynamicImage::ImageRgba8(img).write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let decoded = decode_color_image(&buf.into_inner()).unwrap();
+        assert_eq!(decoded.size(), [8, 6]);
         for size in [[900.0, 700.0], [40.0, 20.0]] {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())), ..Default::default() };
             for _ in 0..3 {
