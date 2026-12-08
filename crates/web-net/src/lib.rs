@@ -1,10 +1,13 @@
 //! The only code in the workspace that opens a connection. GET only, no cookies, no proxy.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub mod h3;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header;
@@ -100,10 +103,18 @@ pub struct Client {
     http: reqwest::Client,
     policy: Policy,
     limits: Limits,
+    user_agent: String,
+    http3: bool,
+    /// Per-origin HTTP/3 UDP port learned from `Alt-Svc: h3=":PORT"`.
+    alt_svc: Arc<Mutex<HashMap<String, Option<u16>>>>,
 }
 
 impl Client {
     pub fn new(policy: Policy, limits: Limits, user_agent: &str) -> Result<Self, Failure> {
+        Self::with_http3(policy, limits, user_agent, false)
+    }
+
+    pub fn with_http3(policy: Policy, limits: Limits, user_agent: &str, http3: bool) -> Result<Self, Failure> {
         let bad = |e: String| Failure::new(Status::InvalidRequest, e);
         // Certificates are verified against Mozilla's roots compiled into the program, so
         // verification contacts nobody else (no OCSP or root download by the OS).
@@ -126,7 +137,14 @@ impl Client {
             .dns_resolver(Arc::new(Guarded(policy)))
             .build()
             .map_err(|e| bad(format!("cannot build the HTTP client: {e}")))?;
-        Ok(Client { http, policy, limits })
+        Ok(Client {
+            http,
+            policy,
+            limits,
+            user_agent: user_agent.to_string(),
+            http3,
+            alt_svc: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub async fn get(&self, url: &Url) -> Result<Page, Failure> {
@@ -366,9 +384,60 @@ impl Client {
         if_modified_since: Option<&str>,
         cookie_header: Option<&str>,
     ) -> Result<Page, Failure> {
+        // Try HTTP/3 over QUIC for HTTPS GET when explicitly enabled or advertised via Alt-Svc.
+        // On QUIC/UDP failure (e.g. blocked UDP), remember and fall back transparently to HTTP/2.
+        if post_body.is_none() && first.scheme() == "https" {
+            let origin = first.origin().ascii_serialization();
+            let advertised = self.alt_svc.lock().ok().and_then(|m| m.get(&origin).copied());
+            let h3_port = match advertised {
+                Some(Some(p)) => Some(Some(p)),
+                Some(None) => None, // Previously failed UDP/QUIC for this origin.
+                None if self.http3 => Some(None),
+                None => None,
+            };
+            if let Some(port_override) = h3_port {
+                match h3::get_h3(
+                    first,
+                    port_override,
+                    self.policy,
+                    &self.limits,
+                    &self.user_agent,
+                    cookie_header,
+                    if_none_match,
+                    if_modified_since,
+                )
+                .await
+                {
+                    Ok(resp) if !(300..400).contains(&resp.status) || resp.status == 304 => {
+                        return self.page_from_h3(first.clone(), resp);
+                    }
+                    Ok(_) => {
+                        // Redirect: let the HTTP/2 follower handle the redirect chain cleanly.
+                    }
+                    Err(f) if f.status == Status::BlockedByPolicy => {
+                        return Err(f);
+                    }
+                    Err(_) => {
+                        if let Ok(mut map) = self.alt_svc.lock() {
+                            map.insert(origin, None);
+                        }
+                    }
+                }
+            }
+        }
+
         let (url, mut response, set_cookies) = self
             .open(first, false, post_body, if_none_match, if_modified_since, cookie_header)
             .await?;
+        if url.scheme() == "https" {
+            if let Some(alt_hdr) = header_raw(&response, header::ALT_SVC) {
+                if let Some(port) = h3::parse_alt_svc_h3(&alt_hdr) {
+                    if let Ok(mut map) = self.alt_svc.lock() {
+                        map.entry(url.origin().ascii_serialization()).or_insert(Some(port));
+                    }
+                }
+            }
+        }
         let status = response.status().as_u16();
         let full_type = header_text(&response, header::CONTENT_TYPE);
         let cache_control = header_text(&response, header::CACHE_CONTROL);
@@ -449,6 +518,62 @@ impl Client {
             max_age,
             vary,
             set_cookies,
+        })
+    }
+
+    fn page_from_h3(&self, url: Url, resp: h3::H3Response) -> Result<Page, Failure> {
+        let status = resp.status;
+        let full_type = resp.full_content_type;
+        let no_store = resp.cache_control.contains("no-store");
+        let max_age = parse_max_age(&resp.cache_control);
+        let content_type = full_type.split(';').next().unwrap_or("").trim().to_string();
+        if status == 304 {
+            return Ok(Page {
+                final_url: url,
+                status,
+                body: String::new(),
+                raw_bytes: Vec::new(),
+                content_type,
+                no_store,
+                retry_after: resp.retry_after,
+                etag: resp.etag,
+                last_modified: resp.last_modified,
+                max_age,
+                vary: resp.vary,
+                set_cookies: resp.set_cookies,
+            });
+        }
+        let maybe_pdf = content_type == "application/pdf"
+            || (status < 400 && (content_type.is_empty() || content_type == "application/octet-stream"));
+        let textual = content_type.is_empty()
+            || content_type.starts_with("text/")
+            || ["json", "xml", "xhtml", "javascript"].iter().any(|k| content_type.contains(k));
+        let is_pdf = content_type == "application/pdf"
+            || (maybe_pdf && resp.body[..resp.body.len().min(1024)].windows(5).any(|w| w == b"%PDF-"));
+        if !textual && !is_pdf && status < 400 {
+            return Err(Failure::new(
+                Status::UnsupportedContent,
+                format!("content type {content_type} is not read by this version"),
+            ));
+        }
+        let (body, raw_bytes, content_type) = if is_pdf && status < 400 {
+            (String::new(), resp.body, "application/pdf".to_string())
+        } else {
+            (decode(&resp.body, &full_type), Vec::new(), content_type)
+        };
+        Ok(Page {
+            final_url: url,
+            status,
+            body,
+            raw_bytes,
+            content_type,
+            no_store,
+            retry_after: resp.retry_after,
+            etag: resp.etag,
+            last_modified: resp.last_modified,
+            max_age,
+            vary: resp.vary,
+            set_cookies: resp.set_cookies,
         })
     }
 }

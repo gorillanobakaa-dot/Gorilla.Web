@@ -84,6 +84,8 @@ pub struct Options {
     pub cookies: bool,
     /// Explicitly authorize POST form submission in agent mode (human mode allows form submission).
     pub allow_post: bool,
+    /// Prefer HTTP/3 over QUIC for HTTPS GET requests (with automatic HTTP/2 fallback).
+    pub http3: bool,
 }
 
 /// Network limits a caller may change.
@@ -109,6 +111,7 @@ impl Default for Options {
             offline: false,
             cookies: false,
             allow_post: false,
+            http3: false,
         }
     }
 }
@@ -121,7 +124,7 @@ fn client(options: &Options) -> Result<Client, Failure> {
     if let Some(bytes) = options.limits.max_bytes {
         limits.max_bytes = bytes.min(64 * 1024 * 1024);
     }
-    Client::new(Policy { allow_private: options.allow_private }, limits, &options.user_agent)
+    Client::with_http3(Policy { allow_private: options.allow_private }, limits, &options.user_agent, options.http3)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

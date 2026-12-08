@@ -38,6 +38,7 @@ Options:
   --objective TEXT   fetch: rank blocks for this task objective (BM25 + field boosts)
   --offline          fetch: serve from local SQLite cache only (zero network)
   --cookies          enable local cookie jar (off by default; stays on this computer)
+  --http3            prefer HTTP/3 over QUIC for HTTPS requests (falls back to HTTP/2)
   --allow-post       explicitly authorize POST form submissions in agent mode
   --site HOST        cache/cookies clear: restrict clearing to one site and its subdomains
   --output FILE      download: the new file to write
@@ -114,6 +115,7 @@ fn parse(args: Vec<String>) -> Result<Command, Failure> {
             "--links" => options.links = true,
             "--offline" => options.offline = true,
             "--cookies" => options.cookies = true,
+            "--http3" => options.http3 = true,
             "--allow-post" => options.allow_post = true,
             "--allow-private" => options.allow_private = true,
             "--third-party" => options.third_party = true,
