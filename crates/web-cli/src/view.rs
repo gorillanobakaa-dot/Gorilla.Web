@@ -623,6 +623,7 @@ mod tests {
             notes: vec!["n".into()],
             blocks,
             id: None,
+            stale: false,
         };
         let blocks = vec![block(Kind::Text, "see[1]"), block(Kind::Heading, "## Links"), block(Kind::Link, "[1] https://a.example/")];
         let p = page(document("https://x.example/", blocks), Action::Help);
