@@ -10,6 +10,7 @@ use web_extract::{Block, Kind};
 pub const ALGORITHM_VERSION: &str = "bm25-simhash-v1";
 const SEED_A: u64 = 0x9e37_79b9_7f4a_7c15;
 const SEED_B: u64 = 0xbf58_476d_1ce4_e5b9;
+const NEAR_DUP_HAMMING: u32 = 14;
 
 const STOP_WORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "did", "do", "does",
@@ -153,10 +154,11 @@ pub fn annotate(blocks: &[Block]) -> Vec<AnnotatedBlock> {
     out
 }
 
-/// Deterministic 64-bit SimHash over word 3-shingles (or unigrams when shorter).
+/// Deterministic 64-bit SimHash over unigrams (short blocks) or word 3-shingles (longer blocks).
 pub fn simhash64(text: &str) -> u64 {
     let words: Vec<String> = fold(text)
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .map(|w| w.trim_matches('.'))
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect();
@@ -174,7 +176,7 @@ pub fn simhash64(text: &str) -> u64 {
             }
         }
     };
-    if words.len() < 3 {
+    if words.len() < 32 {
         for w in &words {
             add_shingle(&mut weights, w);
         }
@@ -278,7 +280,7 @@ pub fn deduplicate(blocks: &[Block]) -> DedupResult {
                         continue;
                     }
                     let dist = (fp ^ prev.simhash).count_ones();
-                    if dist <= 3 && overlap_ratio(&words, &prev.words) >= 0.70 {
+                    if dist <= NEAR_DUP_HAMMING && overlap_ratio(&words, &prev.words) >= 0.70 {
                         if sig == prev.sig {
                             duplicate = true;
                             break;
@@ -574,7 +576,7 @@ pub fn check_sources(sources: &[SourceItem]) -> SourceCheck {
             }
             if words.len() >= 6 && prev.words.len() >= 6 {
                 let dist = (fp ^ prev.simhash).count_ones();
-                if dist <= 3 && overlap_ratio(&words, &prev.words) >= 0.65 {
+                if dist <= NEAR_DUP_HAMMING && overlap_ratio(&words, &prev.words) >= 0.65 {
                     if sig == prev.sig {
                         if !prev.grouped {
                             prev.grouped = true;
