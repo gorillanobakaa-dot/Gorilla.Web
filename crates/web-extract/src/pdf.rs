@@ -126,7 +126,7 @@ fn extract_inner(bytes: &[u8]) -> Result<PdfReport, PdfError> {
     }
 
     Ok(PdfReport {
-        extracted: Extracted { title, blocks, links: Vec::new(), removed: 0, main_only: false },
+        extracted: Extracted { title, blocks, links: Vec::new(), forms: Vec::new(), removed: 0, main_only: false },
         pages: total_pages,
         scanned_pages,
         truncated_pages,

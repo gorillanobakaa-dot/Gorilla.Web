@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
-pub use web_cache::CacheStats;
-pub use web_extract::{Block, Kind, LINK_START};
+pub use web_cache::{CacheStats, CookieStats};
+pub use web_extract::{Block, Form, FormField, Kind, LINK_START};
 use web_net::{Client, Limits, Page};
 pub use web_net::DEFAULT_USER_AGENT;
 use web_policy::{Failure, Policy, Status};
@@ -80,6 +80,10 @@ pub struct Options {
     pub objective: Option<String>,
     /// Serve only from local SQLite cache with zero network requests (Stage 10).
     pub offline: bool,
+    /// Enable the local cookie jar (off by default; cookies stay on this computer and can be erased).
+    pub cookies: bool,
+    /// Explicitly authorize POST form submission in agent mode (human mode allows form submission).
+    pub allow_post: bool,
 }
 
 /// Network limits a caller may change.
@@ -103,6 +107,8 @@ impl Default for Options {
             person: false,
             objective: None,
             offline: false,
+            cookies: false,
+            allow_post: false,
         }
     }
 }
@@ -125,6 +131,9 @@ pub struct Document {
     pub retrieved_at: String,
     pub notes: Vec<String>,
     pub blocks: Vec<Block>,
+    /// Forms extracted from HTML pages (for human TUI/window or authorized form submission).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<Form>,
     /// True when this document is a stale cached copy (emits `STALE`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub stale: bool,
@@ -161,6 +170,29 @@ pub fn cache_stats() -> Result<CacheStats, Failure> {
 pub fn cache_clear(site: Option<&str>) -> Result<usize, Failure> {
     let mut cache = open_cache().ok_or_else(|| Failure::new(Status::OfflineMiss, "cache directory unavailable"))?;
     cache.clear(site).map_err(|e| Failure::new(Status::InvalidRequest, e))
+}
+
+pub fn cookie_stats() -> Result<CookieStats, Failure> {
+    let cache = open_cache().ok_or_else(|| Failure::new(Status::OfflineMiss, "cache directory unavailable"))?;
+    cache.cookie_stats().map_err(|e| Failure::new(Status::InvalidRequest, e))
+}
+
+pub fn cookie_clear(site: Option<&str>) -> Result<usize, Failure> {
+    let cache = open_cache().ok_or_else(|| Failure::new(Status::OfflineMiss, "cache directory unavailable"))?;
+    cache.clear_cookies(site).map_err(|e| Failure::new(Status::InvalidRequest, e))
+}
+
+fn persist_cookies(page: &Page) {
+    if page.set_cookies.is_empty() {
+        return;
+    }
+    if let Some(cache) = open_cache() {
+        for (origin_url, header) in &page.set_cookies {
+            if let Ok(parsed) = Url::parse(origin_url) {
+                let _ = cache.store_cookies(std::slice::from_ref(header), &parsed);
+            }
+        }
+    }
 }
 
 fn address_of(address: &str) -> Result<Url, Failure> {
@@ -209,9 +241,14 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
         return fetch_hn_algolia(&client, &url, options).await;
     }
 
-    let cond_etag = cached.as_ref().and_then(|c| c.etag.as_deref());
-    let cond_lm = cached.as_ref().and_then(|c| c.last_modified.as_deref());
-    let page = match client.get_conditional(&url, cond_etag, cond_lm).await {
+    let cond_etag = if options.cookies { None } else { cached.as_ref().and_then(|c| c.etag.as_deref()) };
+    let cond_lm = if options.cookies { None } else { cached.as_ref().and_then(|c| c.last_modified.as_deref()) };
+    let cookie_hdr = if options.cookies {
+        open_cache().and_then(|c| c.cookie_header(&url))
+    } else {
+        None
+    };
+    let page = match client.get_with_cookies(&url, cond_etag, cond_lm, cookie_hdr.as_deref()).await {
         Ok(page) => page,
         Err(failure) => {
             if matches!(failure.status, Status::Timeout | Status::NetworkError | Status::HttpError) {
@@ -227,6 +264,10 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
             return Err(failure);
         }
     };
+
+    if options.cookies {
+        persist_cookies(&page);
+    }
 
     if page.status == 304 {
         if let Some(snap) = cached {
@@ -247,6 +288,55 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
             }
         }
     }
+
+    let allow_cache = !page.no_store && !(options.cookies && (cookie_hdr.is_some() || !page.set_cookies.is_empty()));
+    finish_page(&client, url, page, options, allow_cache).await
+}
+
+/// Submits an HTML form (`GET` or `POST`). `POST` requires human mode (`options.person`) or `--allow-post`.
+pub async fn submit_form(
+    action: &str,
+    method: &str,
+    fields: &[(String, String)],
+    options: &Options,
+) -> Result<Document, Failure> {
+    let mut url = address_of(action)?;
+    if method.eq_ignore_ascii_case("POST") {
+        if !options.person && !options.allow_post {
+            return Err(Failure::new(
+                Status::BlockedByPolicy,
+                "POST form submission requires explicit authorization (--allow-post)",
+            ));
+        }
+        let client = client(options)?;
+        let cookie_hdr = if options.cookies {
+            open_cache().and_then(|c| c.cookie_header(&url))
+        } else {
+            None
+        };
+        let page = client.post_form(&url, fields, cookie_hdr.as_deref()).await?;
+        if options.cookies {
+            persist_cookies(&page);
+        }
+        finish_page(&client, url, page, options, false).await
+    } else {
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in fields {
+                pairs.append_pair(k, v);
+            }
+        }
+        fetch(url.as_str(), options).await
+    }
+}
+
+async fn finish_page(
+    client: &Client,
+    url: Url,
+    page: Page,
+    options: &Options,
+    allow_cache: bool,
+) -> Result<Document, Failure> {
 
     if let Some(path) = &options.save_body {
         let raw = if page.raw_bytes.is_empty() { page.body.as_bytes() } else { page.raw_bytes.as_slice() };
@@ -292,7 +382,7 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
                 Js::Auto => scripted && (verdict.is_err() || length(&extracted.blocks) < LITTLE_TEXT),
             };
             if run {
-                let done = script::render(&client, page, options).await?;
+                let done = script::render(client, page, options).await?;
                 page = done.page;
                 script_notes = done.notes;
                 let after = text_of(&done.html, &page.final_url, options);
@@ -370,11 +460,12 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
         retrieved_at: now(),
         notes,
         blocks: extracted.blocks,
+        forms: extracted.forms,
         stale: false,
         partial,
         id: None,
     };
-    if !page.no_store {
+    if allow_cache {
         document.id = save_snapshot(&document, None, Some(&page), options);
     }
     Ok(document)
@@ -412,6 +503,7 @@ async fn fetch_hn_algolia(client: &Client, url: &Url, options: &Options) -> Resu
         retrieved_at: now(),
         notes: vec![format!("{} results via hn.algolia.com public JSON API", blocks.len())],
         blocks,
+        forms: Vec::new(),
         stale: false,
         partial: false,
         id: None,
@@ -475,6 +567,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
             retrieved_at: now(),
             notes: vec![note],
             blocks,
+            forms: Vec::new(),
             stale: false,
             partial: false,
             id: None,
@@ -595,6 +688,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
                 retrieved_at: now(),
                 notes: vec!["the engine reports no results".into()],
                 blocks: Vec::new(),
+                forms: Vec::new(),
                 stale: false,
                 partial: false,
                 id: None,
@@ -644,6 +738,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         retrieved_at: now(),
         notes,
         blocks,
+        forms: Vec::new(),
         stale: false,
         partial: false,
         id: None,

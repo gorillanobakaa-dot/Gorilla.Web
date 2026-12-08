@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
-use web_core::{Block, Document, Kind, Options};
+use web_core::{Block, Document, Form, Kind, Options};
 use web_policy::{Failure, Status};
 
 /// Both languages of one message.
@@ -16,6 +16,11 @@ pub enum Action {
     Fetch(String),
     Search(String),
     Download(String),
+    SubmitForm {
+        action: String,
+        method: String,
+        fields: Vec<(String, String)>,
+    },
     Find(String),
     /// The page or search that is shown, in the person's own browser.
     Outside,
@@ -48,6 +53,8 @@ pub struct Page {
     pub blocks: Vec<Block>,
     /// Addresses by link number, from 1.
     pub links: Vec<String>,
+    /// Extracted HTML forms on the page.
+    pub forms: Vec<Form>,
     /// The first line shown.
     pub top: usize,
     /// What loads this page once more.
@@ -81,7 +88,7 @@ pub fn page(document: Document, again: Action) -> Page {
     for note in document.notes {
         blocks.push(block(Kind::Quote, note));
     }
-    Page { title: document.title, address: document.url, blocks, links, top: 0, again: Some(again) }
+    Page { title: document.title, address: document.url, blocks, links, forms: document.forms, top: 0, again: Some(again) }
 }
 
 pub fn looks_like_address(text: &str) -> bool {
@@ -171,6 +178,9 @@ fn work(action: Action, provider: &str, limit: usize, options: &Options) -> Resu
     let document = match &action {
         Action::Fetch(address) => runtime.block_on(web_core::fetch(address, options))?,
         Action::Search(words) => runtime.block_on(web_core::search(words, provider, limit, options))?,
+        Action::SubmitForm { action: target, method, fields } => {
+            runtime.block_on(web_core::submit_form(target, method, fields, options))?
+        }
         Action::Download(address) => {
             let path = free_path(&downloads(), &file_name(address));
             let done = runtime.block_on(web_core::download(address, &path, options))?;
@@ -234,5 +244,5 @@ pub fn failure_page(failure: &Failure, action: Option<Action>, romanian: bool) -
         _ => String::new(),
     };
     let title = say(("Nu s-a deschis", "Not opened")).to_string();
-    Page { title, address, blocks, links: Vec::new(), top: 0, again: action }
+    Page { title, address, blocks, links: Vec::new(), forms: Vec::new(), top: 0, again: action }
 }

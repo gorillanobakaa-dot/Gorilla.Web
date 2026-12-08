@@ -11,6 +11,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub mod cookies;
+pub use cookies::CookieStats;
+
 /// Maximum cached snapshots kept before LRU eviction.
 pub const MAX_ENTRIES: usize = 2000;
 /// Maximum total stored document bytes before LRU eviction (512 MiB).
@@ -156,6 +159,7 @@ impl Cache {
              );",
         )
         .map_err(|e| format!("cannot initialize cache schema: {e}"))?;
+        cookies::init_schema(&conn)?;
         Ok(Cache { dir: dir.to_path_buf(), db_path, conn })
     }
 
@@ -462,6 +466,26 @@ impl Cache {
             doc_json: r.get(10)?,
         })
     }
+
+    pub fn store_cookies(&self, headers: &[String], request_url: &Url) -> Result<(), String> {
+        let now = now_unix();
+        for h in headers {
+            cookies::store_set_cookie(&self.conn, h, request_url, now)?;
+        }
+        Ok(())
+    }
+
+    pub fn cookie_header(&self, url: &Url) -> Option<String> {
+        cookies::cookie_header(&self.conn, url, now_unix())
+    }
+
+    pub fn cookie_stats(&self) -> Result<CookieStats, String> {
+        cookies::stats(&self.conn, &self.db_path, now_unix())
+    }
+
+    pub fn clear_cookies(&self, site: Option<&str>) -> Result<usize, String> {
+        cookies::clear(&self.conn, site)
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +616,46 @@ mod tests {
         assert_eq!(cache.stats().unwrap().entries, 2);
         assert!(cache.get_by_id("0000000000000000").is_none());
         assert!(cache.get_by_id("0000000000000003").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookies_store_scope_expire_and_clear() {
+        let dir = temp_dir("cookies");
+        let cache = Cache::open(&dir).unwrap();
+        let https_url = Url::parse("https://app.example.com/account/home").unwrap();
+        let http_url = Url::parse("http://app.example.com/account/home").unwrap();
+        let other_url = Url::parse("https://evil.org/").unwrap();
+        let sub_url = Url::parse("https://sub.example.com/").unwrap();
+
+        cache
+            .store_cookies(
+                &[
+                    "sid=abc123; Path=/account; Secure; HttpOnly".into(),
+                    "prefs=dark; Domain=example.com; Path=/; Max-Age=3600".into(),
+                    "bad=1; Domain=evil.org".into(),
+                ],
+                &https_url,
+            )
+            .unwrap();
+
+        // Secure cookie sent over https, omitted over http; cross-domain cookie rejected.
+        let hdr_https = cache.cookie_header(&https_url).unwrap();
+        assert!(hdr_https.contains("sid=abc123") && hdr_https.contains("prefs=dark"), "{hdr_https}");
+        let hdr_http = cache.cookie_header(&http_url).unwrap();
+        assert!(!hdr_http.contains("sid=abc123") && hdr_http.contains("prefs=dark"), "{hdr_http}");
+        assert!(cache.cookie_header(&other_url).is_none());
+        assert_eq!(cache.cookie_header(&sub_url).as_deref(), Some("prefs=dark"));
+
+        // Max-Age=0 deletes the cookie.
+        cache.store_cookies(&["sid=; Path=/account; Max-Age=0".into()], &https_url).unwrap();
+        assert_eq!(cache.cookie_header(&https_url).as_deref(), Some("prefs=dark"));
+
+        let st = cache.cookie_stats().unwrap();
+        assert_eq!(st.cookies, 1);
+        assert_eq!(cache.clear_cookies(Some("example.com")).unwrap(), 1);
+        assert_eq!(cache.cookie_stats().unwrap().cookies, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
