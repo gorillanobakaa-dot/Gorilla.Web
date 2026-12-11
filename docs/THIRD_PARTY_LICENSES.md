@@ -191,10 +191,9 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `h3-quinn` | 0.0.10 | MIT |
 | `half` | 2.7.1 | MIT OR Apache-2.0 |
 | `harfrust` | 0.15.0 | MIT |
-| `hashbrown` | 0.14.5 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.15.5 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
-| `hashlink` | 0.9.1 | MIT OR Apache-2.0 |
+| `hashlink` | 0.12.3 | MIT OR Apache-2.0 |
 | `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |
 | `html5ever` | 0.40.1 | MIT OR Apache-2.0 |
@@ -234,7 +233,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `libloading` | 0.8.9 | ISC |
 | `libm` | 0.2.16 | MIT |
 | `libredox` | 0.1.25 | MIT |
-| `libsqlite3-sys` | 0.30.1 | MIT |
+| `libsqlite3-sys` | 0.41.0 | MIT |
 | `linebender_resource_handle` | 0.1.1 | Apache-2.0 OR MIT |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `linux-raw-sys` | 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -352,7 +351,8 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `rquickjs` | 0.15.0 | MIT |
 | `rquickjs-core` | 0.15.0 | MIT |
 | `rquickjs-sys` | 0.15.0 | MIT |
-| `rusqlite` | 0.32.1 | MIT |
+| `rsqlite-vfs` | 0.2.0 | MIT |
+| `rusqlite` | 0.44.0 | MIT |
 | `rustc-hash` | 1.1.0 | Apache-2.0/MIT |
 | `rustc-hash` | 2.1.4 | Apache-2.0 OR MIT |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
@@ -379,7 +379,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `serde` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_core` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_derive` | 1.0.229 | MIT OR Apache-2.0 |
-| `serde_json` | 1.0.156 | MIT OR Apache-2.0 |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
 | `serde_repr` | 0.1.21 | MIT OR Apache-2.0 |
 | `servo_arc` | 0.5.0 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
@@ -400,6 +400,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `smithay-clipboard` | 0.7.3 | MIT |
 | `smol_str` | 0.2.2 | MIT OR Apache-2.0 |
 | `socket2` | 0.6.5 | MIT OR Apache-2.0 |
+| `sqlite-wasm-rs` | 0.7.0 | MIT |
 | `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 |
 | `static_assertions` | 1.1.0 | MIT OR Apache-2.0 |
 | `string_cache` | 0.11.0 | MIT OR Apache-2.0 |

@@ -460,7 +460,7 @@ mod tests {
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let req = format!(
-            "{{\"id\":20,\"op\":\"fetch\",\"url\":\"http://{addr}/\",\"allow_private\":true,\"js\":\"off\",\"objective\":\"tokio::select token.cancelled()\",\"max_output_tokens\":600}}"
+            "{{\"id\":20,\"op\":\"fetch\",\"url\":\"http://{addr}/\",\"allow_private\":true,\"js\":\"off\",\"objective\":\"tokio::select token.cancelled()\",\"max_output_tokens\":900}}"
         );
         let raw = handle_line(&req, &rt);
         let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
