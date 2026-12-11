@@ -719,3 +719,22 @@ mod tests {
         assert_eq!(page.images[1].alt, "Mountain view");
     }
 }
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+
+    /// Speed of HTML extraction; see `speed_pack` in web-budget for what the ceiling means.
+    #[test]
+    fn speed_extract() {
+        let body: String = (0..5000).map(|i| format!("<h2>Part {i}</h2><p>Words and a <a href=\"/p{i}\">link</a> in part {i}.</p>")).collect();
+        let html = format!("<html><title>big</title><body><main>{body}</main></body></html>");
+        let base = url::Url::parse("https://example.com/").unwrap();
+        let started = std::time::Instant::now();
+        let found = extract(&html, &base, true);
+        let took = started.elapsed();
+        println!("speed_extract: {} bytes, {} blocks, in {took:?}", html.len(), found.blocks.len());
+        assert!(!found.blocks.is_empty());
+        assert!(took.as_secs() < 30, "{took:?}");
+    }
+}

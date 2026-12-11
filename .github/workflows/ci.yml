@@ -24,6 +24,31 @@ jobs:
           persist-credentials: false
       - run: cargo build --release --locked
       - run: cargo test --release --locked --no-fail-fast
+      - name: Speed, as numbers in the log
+        run: cargo test --release --locked -p web-budget -p web-extract -p web-index speed_ -- --nocapture --test-threads=1
+
+  # Licenses, known security advisories and where the crates come from. cargo-deny reads the
+  # RustSec advisory list from GitHub; nothing about a person or a computer of ours is sent.
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: The license list names every crate (and the check can fail)
+        run: python3 tests/licenses.py --self-test && python3 tests/licenses.py
+      - run: cargo install cargo-deny --locked
+      - run: cargo deny --locked check advisories licenses sources
+      - name: The license check can fail
+        run: |
+          printf '[licenses]\nallow = []\n' > "$RUNNER_TEMP/none.toml"
+          if cargo deny --locked check --config "$RUNNER_TEMP/none.toml" licenses; then
+            echo "an empty allow list passed: the check proves nothing"; exit 1
+          fi
 
   # The programs Gorilla OpenCode carries: one file each, for an Intel or AMD computer.
   programs:
@@ -61,10 +86,19 @@ jobs:
       - name: The terminal view opens, reads a page and leaves
         if: runner.os != 'Windows'
         run: python3 tests/terminal_view.py target/${{ matrix.target }}/release/gorilla-web
+      - name: Checksums beside the program
+        shell: bash
+        run: |
+          cd target/${{ matrix.target }}/release
+          for f in gorilla-web gorilla-web.exe; do
+            if [ -f "$f" ]; then python3 -c 'import hashlib,sys; n=sys.argv[1]; print(hashlib.sha256(open(n,"rb").read()).hexdigest()+"  "+n)' "$f" >> SHA256SUMS; fi
+          done
+          cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gorilla-web-${{ matrix.name }}
           path: |
+            target/${{ matrix.target }}/release/SHA256SUMS
             target/${{ matrix.target }}/release/gorilla-web
             target/${{ matrix.target }}/release/gorilla-web.exe
           if-no-files-found: error

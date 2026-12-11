@@ -73,6 +73,11 @@ struct Json<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     title: &'a str,
     retrieved_at: &'a str,
+    /// `live`, `cached`, `revalidated` or `stale`.
+    freshness: &'a str,
+    /// Where passages or sources disagree; neither side was dropped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conflicts: Vec<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     notes: &'a [String],
     tokens_estimate: usize,
@@ -86,6 +91,14 @@ fn render_block(block: &Block) -> String {
         Kind::Code => format!("```{}\n{}\n```", block.lang, block.text),
         _ => block.text.clone(),
     }
+}
+
+/// The first word of the `freshness:` note; without one the page was downloaded by this call.
+fn freshness(header: &Header) -> &str {
+    if header.stale {
+        return "stale";
+    }
+    header.notes.iter().find_map(|n| n.strip_prefix("freshness: ")).and_then(|l| l.split_whitespace().next()).unwrap_or("live")
 }
 
 fn render(header: &Header, blocks: &[Block], next: Option<&str>, json: bool) -> (String, usize) {
@@ -103,6 +116,8 @@ fn render(header: &Header, blocks: &[Block], next: Option<&str>, json: bool) -> 
                 url: &header.url,
                 title: &header.title,
                 retrieved_at: &header.retrieved_at,
+                freshness: freshness(header),
+                conflicts: header.notes.iter().filter_map(|n| n.strip_prefix("conflict: ")).collect(),
                 notes: &header.notes,
                 tokens_estimate: tokens,
                 tokenizer: TOKENIZER,
@@ -283,6 +298,37 @@ mod tests {
                 assert!(seen.contains("End."), "{max} {json}");
             }
         }
+    }
+
+    #[test]
+    fn freshness_and_conflicts_are_labeled() {
+        let value = |header: &Header| -> serde_json::Value {
+            serde_json::from_str(&pack(header, &blocks(), Position::default(), 5000, true, |p| p.to_text()).unwrap()).unwrap()
+        };
+        let live = value(&header());
+        assert_eq!(live["freshness"], "live");
+        assert!(live.get("conflicts").is_none());
+        let notes = vec!["freshness: cached (saved copy)".to_string(), "conflict: [2.4] vs [2.1]".to_string()];
+        let cached = value(&Header { notes, ..header() });
+        assert_eq!(cached["freshness"], "cached");
+        assert_eq!(cached["conflicts"][0], "[2.4] vs [2.1]");
+        assert_eq!(value(&Header { stale: true, ..header() })["freshness"], "stale");
+    }
+
+    /// Speed: the ceiling is far above what any of the three systems needs, so only a large
+    /// slowdown (such as a quadratic loop) fails. The time is printed in the CI log.
+    #[test]
+    fn speed_pack() {
+        let many: Vec<Block> = (0..2000)
+            .map(|i| Block { kind: Kind::Text, text: format!("Paragraph {i}: {}", "some ordinary words here. ".repeat(8)), lang: String::new() })
+            .collect();
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            pack(&header(), &many, Position::default(), 2000, false, |p| p.to_text()).unwrap();
+        }
+        let took = started.elapsed();
+        println!("speed_pack: 20 packs of 2000 blocks in {took:?}");
+        assert!(took.as_secs() < 30, "{took:?}");
     }
 
     #[test]
