@@ -232,10 +232,10 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
             .map_err(|_| Failure::new(Status::OfflineMiss, "cached document could not be read"))?;
         doc.id = Some(snap.id.clone());
         if snap.is_fresh(web_cache::now_unix(), web_cache::DEFAULT_TTL_SECS) {
-            doc.notes.push("served from local cache (offline)".into());
+            mark_freshness(&mut doc, "cached (offline, within its lifetime)");
         } else {
             doc.stale = true;
-            doc.notes.push("stale cached copy (offline; TTL expired)".into());
+            mark_freshness(&mut doc, "stale (offline; lifetime over)");
         }
         return Ok(doc);
     }
@@ -262,7 +262,7 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
                     if let Ok(mut doc) = serde_json::from_str::<Document>(&snap.doc_json) {
                         doc.id = Some(snap.id);
                         doc.stale = true;
-                        doc.notes.push(format!("stale cached copy: origin failed ({})", failure.detail));
+                        mark_freshness(&mut doc, &format!("stale (origin failed: {})", failure.detail));
                         return Ok(doc);
                     }
                 }
@@ -289,7 +289,7 @@ pub async fn fetch(address: &str, options: &Options) -> Result<Document, Failure
                 }
                 doc.id = Some(snap.id);
                 doc.stale = false;
-                doc.notes.push("revalidated via HTTP 304 Not Modified".into());
+                mark_freshness(&mut doc, "revalidated (HTTP 304 Not Modified)");
                 return Ok(doc);
             }
         }
@@ -429,7 +429,7 @@ async fn finish_page(
     if dedup.removed > 0 {
         notes.push(format!("{} duplicate block(s) collapsed", dedup.removed));
     }
-    notes.extend(dedup.conflict_notes);
+    notes.extend(dedup.conflict_notes.into_iter().map(conflict));
     if let Some(objective) = options.objective.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let url_str = page.final_url.to_string();
         let ranked = web_index::rank_blocks(
@@ -587,13 +587,13 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
         if snap.is_fresh(web_cache::now_unix(), SEARCH_FRESH.as_secs()) {
             if let Ok(mut document) = serde_json::from_str::<Document>(&snap.doc_json) {
                 document.id = Some(id);
-                document.notes.push("saved copy of the same search, nothing was sent".into());
+                mark_freshness(&mut document, "cached (same search, nothing was sent)");
                 return Ok(document);
             }
         }
     } else if age(&format!("{id}.json")).is_some_and(|a| a < SEARCH_FRESH) {
         if let Ok(mut document) = open(&id) {
-            document.notes.push("saved copy of the same search, nothing was sent".into());
+            mark_freshness(&mut document, "cached (same search, nothing was sent)");
             return Ok(document);
         }
     }
@@ -735,7 +735,7 @@ pub async fn search(words: &str, provider: &str, limit: usize, options: &Options
     if source_check.duplicate_groups > 0 {
         notes.push(format!("{} mirror duplicate group(s) among results", source_check.duplicate_groups));
     }
-    notes.extend(source_check.conflicts);
+    notes.extend(source_check.conflicts.into_iter().map(conflict));
     if !on_topic(words, &hits) && engines.iter().all(|e| e.0 != web_search::ANSWERS) {
         notes.push("the results share almost no words with the query: probably unrelated".into());
     }
@@ -775,6 +775,18 @@ pub async fn fetch_image(url: &str, options: &Options) -> Result<(Vec<u8>, Strin
     client.get_image(&parsed, cookie_header.as_deref()).await
 }
 
+/// A note that two passages or sources disagree; the prefix is what `--json` collects.
+fn conflict(text: String) -> String {
+    format!("conflict: {text}")
+}
+
+/// Says where a copy came from. A document has one such label: the newest replaces an older one.
+/// A document without one was downloaded by this call.
+fn mark_freshness(document: &mut Document, label: &str) {
+    document.notes.retain(|n| !n.starts_with("freshness: "));
+    document.notes.push(format!("freshness: {label}"));
+}
+
 /// A saved document by its name. Nothing is downloaded.
 pub fn open(id: &str) -> Result<Document, Failure> {
     if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -784,13 +796,22 @@ pub fn open(id: &str) -> Result<Document, Failure> {
     if let Some(snap) = open_cache().and_then(|c| c.get_by_id(id)) {
         let mut document: Document = serde_json::from_str(&snap.doc_json).map_err(|_| miss())?;
         document.id = Some(id.to_string());
+        mark_saved(&mut document);
         return Ok(document);
     }
     let path = cache_dir().ok_or_else(miss)?.join(format!("{id}.json"));
     let text = std::fs::read_to_string(path).map_err(|_| miss())?;
     let mut document: Document = serde_json::from_str(&text).map_err(|_| miss())?;
     document.id = Some(id.to_string());
+    mark_saved(&mut document);
     Ok(document)
+}
+
+/// A reopened copy is never "live"; one saved as stale stays stale.
+fn mark_saved(document: &mut Document) {
+    if !document.stale {
+        mark_freshness(document, "cached (saved copy, nothing downloaded)");
+    }
 }
 
 fn age(file: &str) -> Option<Duration> {
@@ -1053,6 +1074,19 @@ fn utc(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_carries_one_freshness_label() {
+        let mut document: Document =
+            serde_json::from_str(r#"{"url":"u","title":"t","retrieved_at":"r","notes":["a"],"blocks":[]}"#).unwrap();
+        mark_saved(&mut document);
+        mark_freshness(&mut document, "revalidated (HTTP 304 Not Modified)");
+        assert_eq!(document.notes, ["a", "freshness: revalidated (HTTP 304 Not Modified)"]);
+        document.stale = true;
+        document.notes.truncate(1);
+        mark_saved(&mut document);
+        assert_eq!(document.notes, ["a"]);
+    }
 
     #[test]
     fn dates() {

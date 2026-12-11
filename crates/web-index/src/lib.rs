@@ -710,3 +710,25 @@ mod tests {
         assert!(check.conflicts[0].contains("2.4.1") && check.conflicts[0].contains("2.1.0"));
     }
 }
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+
+    /// Speed of duplicate removal; see `speed_pack` in web-budget for what the ceiling means.
+    #[test]
+    fn speed_deduplicate() {
+        let many: Vec<Block> = (0..2000)
+            .map(|i| Block {
+                kind: Kind::Text,
+                text: format!("Entry {i} describes release {i}.{} of the program and how a person installs it.", i % 7),
+                lang: String::new(),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let result = deduplicate(&many);
+        let took = started.elapsed();
+        println!("speed_deduplicate: 2000 blocks, {} kept, in {took:?}", result.blocks.len());
+        assert!(took.as_secs() < 30, "{took:?}");
+    }
+}

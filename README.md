@@ -235,14 +235,31 @@ system DNS resolver.
 | `url`, `encoding_rs`, `serde`, `serde_json`, compression crates | formats | Local code. |
 | crates.io | build time only | Serves the versions in `Cargo.lock`; learns what is downloaded and from which address. |
 
-The dependency tree has not been audited (`cargo-deny`, `cargo-audit` not run). Licenses:
-[docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md).
+GitHub checks every change with `cargo deny` (`deny.toml`): licenses, known security advisories
+(RustSec) and where each crate comes from. That is a check against published lists, not a review of
+the code. Licenses: [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md), rewritten with
+`python tests/licenses.py --write`.
 
-## Not in this version
+## Freshness and conflicts
 
-Pictures and forms in the window, PDF and images, cookies
-and sessions, forms, HTTP/3, relevance ranking and duplicate removal inside a page, the persistent
-index, a `--stdio` agent protocol, and wiring into Fieldkit.
+A copy that was not downloaded by this call says so in a `freshness:` note: `cached`, `revalidated`
+or `stale`. Where two passages or sources give different values, a `conflict:` note names them and
+both are kept. `--json` has the same as `freshness` (`live` when downloaded now) and `conflicts`.
+
+## Speed
+
+CI prints the time of text extraction, duplicate removal and packing on Windows, Linux and an Intel
+Mac (the `speed_` tests). The limits catch only a large slowdown. There is no comparison with other
+programs.
+
+## Not built, and why
+
+- **Model tokenizers.** Counts are `estimate-v1`, which counts high on purpose. Anthropic publishes
+  no tokenizer for its current models, so exact counts could cover some vendors only; each table
+  adds megabytes to the program and goes out of date with the next model.
+- **Signed checksums.** CI writes `SHA256SUMS` beside each program, which detects a damaged or
+  swapped file. It is not a signature. There is no release to sign yet, and a signing key kept on
+  GitHub would prove only that GitHub built the file. A signature needs a key the owner holds.
 
 ## Build
 

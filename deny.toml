@@ -1,0 +1,15 @@
+# cargo deny: run by the `dependencies` job in .github/workflows/ci.yml.
+[advisories]
+# An unmaintained crate is reported only when this workspace depends on it directly.
+unmaintained = "workspace"
+
+[licenses]
+allow = [
+    "0BSD", "AGPL-3.0-or-later", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0",
+    "CDLA-Permissive-2.0", "ISC", "MIT", "MPL-2.0", "OFL-1.1", "Ubuntu-font-1.0", "Unicode-3.0",
+    "Unlicense", "Zlib",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

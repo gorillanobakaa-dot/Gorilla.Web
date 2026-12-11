@@ -25,6 +25,8 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `accesskit_windows` | 0.35.3 | MIT OR Apache-2.0 |
 | `accesskit_winit` | 0.34.3 | Apache-2.0 |
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| `adobe-cmap-parser` | 0.4.1 | MIT |
+| `aes` | 0.8.4 | MIT OR Apache-2.0 |
 | `ahash` | 0.8.16 | MIT OR Apache-2.0 |
 | `alloc-no-stdlib` | 3.0.0 | BSD-3-Clause |
 | `alloc-stdlib` | 0.3.0 | BSD-3-Clause |
@@ -55,6 +57,8 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `bit-vec` | 0.9.1 | Apache-2.0 OR MIT |
 | `bitflags` | 1.3.2 | MIT/Apache-2.0 |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
+| `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
+| `block-padding` | 0.3.3 | MIT OR Apache-2.0 |
 | `block2` | 0.5.1 | MIT |
 | `block2` | 0.6.2 | MIT |
 | `blocking` | 1.7.0 | Apache-2.0 OR MIT |
@@ -69,13 +73,18 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `calloop` | 0.14.5 | MIT |
 | `calloop-wayland-source` | 0.3.0 | MIT |
 | `calloop-wayland-source` | 0.4.1 | MIT |
+| `cbc` | 0.1.2 | MIT OR Apache-2.0 |
 | `cc` | 1.13.0 | MIT OR Apache-2.0 |
+| `cff-parser` | 0.2.0 | MIT OR Apache-2.0 |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `cfg_aliases` | 0.2.2 | MIT |
 | `cgl` | 0.3.2 | MIT / Apache-2.0 |
+| `chacha20` | 0.10.2 | MIT OR Apache-2.0 |
+| `cipher` | 0.4.4 | MIT OR Apache-2.0 |
 | `clipboard-win` | 5.5.0 | BSL-1.0 |
 | `codespan-reporting` | 0.13.1 | Apache-2.0 |
 | `color` | 0.3.3 | Apache-2.0 OR MIT |
+| `color_quant` | 1.1.0 | MIT |
 | `combine` | 4.6.9 | MIT |
 | `compression-codecs` | 0.4.49 | MIT OR Apache-2.0 |
 | `compression-core` | 0.4.34 | MIT OR Apache-2.0 |
@@ -86,16 +95,20 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `core-graphics` | 0.23.2 | MIT OR Apache-2.0 |
 | `core-graphics-types` | 0.1.3 | MIT OR Apache-2.0 |
 | `core_detect` | 1.0.0 | MIT/Apache-2.0 |
+| `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 |
+| `cpufeatures` | 0.3.1 | MIT OR Apache-2.0 |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 |
 | `crossbeam-utils` | 0.8.23 | MIT OR Apache-2.0 |
 | `crossterm` | 0.29.0 | MIT |
 | `crossterm_winapi` | 0.9.1 | MIT |
 | `crunchy` | 0.2.4 | MIT |
+| `crypto-common` | 0.1.7 | MIT OR Apache-2.0 |
 | `cssparser` | 0.38.0 | MPL-2.0 |
 | `cssparser-macros` | 0.7.1 | MPL-2.0 |
 | `cursor-icon` | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
 | `derive_more` | 2.1.1 | MIT |
 | `derive_more-impl` | 2.1.1 | MIT |
+| `digest` | 0.10.7 | MIT OR Apache-2.0 |
 | `dispatch` | 0.2.0 | MIT |
 | `dispatch2` | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | `displaydoc` | 0.2.7 | MIT OR Apache-2.0 |
@@ -105,6 +118,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `dpi` | 0.1.2 | Apache-2.0 AND MIT |
 | `dtoa` | 1.0.11 | MIT OR Apache-2.0 |
 | `dtoa-short` | 0.3.5 | MPL-2.0 |
+| `ecb` | 0.1.2 | MIT |
 | `ecolor` | 0.38.0 | MIT OR Apache-2.0 |
 | `eframe` | 0.38.0 | MIT OR Apache-2.0 |
 | `ego-tree` | 0.11.1 | ISC |
@@ -124,9 +138,12 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `equivalent` | 1.0.3 | Apache-2.0 OR MIT |
 | `errno` | 0.3.15 | MIT OR Apache-2.0 |
 | `error-code` | 3.4.0 | BSL-1.0 |
+| `euclid` | 0.20.14 | MIT / Apache-2.0 |
 | `euclid` | 0.22.14 | MIT OR Apache-2.0 |
 | `event-listener` | 5.4.2 | Apache-2.0 OR MIT |
 | `event-listener-strategy` | 0.5.4 | Apache-2.0 OR MIT |
+| `fallible-iterator` | 0.3.0 | MIT/Apache-2.0 |
+| `fallible-streaming-iterator` | 0.1.9 | MIT/Apache-2.0 |
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT |
 | `fax` | 0.2.7 | MIT |
 | `fdeflate` | 0.3.7 | MIT OR Apache-2.0 |
@@ -144,18 +161,22 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `foreign-types-macros` | 0.2.4 | MIT/Apache-2.0 |
 | `foreign-types-shared` | 0.3.1 | MIT/Apache-2.0 |
 | `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 |
+| `futures` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-channel` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 |
+| `futures-executor` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-io` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-lite` | 2.7.0 | Apache-2.0 OR MIT |
 | `futures-macro` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-sink` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-task` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-util` | 0.3.34 | MIT OR Apache-2.0 |
+| `generic-array` | 0.14.7 | MIT |
 | `gethostname` | 1.1.0 | Apache-2.0 |
 | `getopts` | 0.2.24 | MIT OR Apache-2.0 |
 | `getrandom` | 0.2.17 | MIT OR Apache-2.0 |
 | `getrandom` | 0.4.3 | MIT OR Apache-2.0 |
+| `gif` | 0.14.2 | MIT OR Apache-2.0 |
 | `gl_generator` | 0.14.0 | Apache-2.0 |
 | `glifo` | 0.5.0 | Apache-2.0 OR MIT |
 | `glow` | 0.17.0 | MIT OR Apache-2.0 OR Zlib |
@@ -166,10 +187,13 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `glutin_wgl_sys` | 0.6.1 | Apache-2.0 |
 | `guillotiere` | 0.7.0 | MIT/Apache-2.0 |
 | `h2` | 0.4.21 | MIT |
+| `h3` | 0.0.8 | MIT |
+| `h3-quinn` | 0.0.10 | MIT |
 | `half` | 2.7.1 | MIT OR Apache-2.0 |
 | `harfrust` | 0.15.0 | MIT |
 | `hashbrown` | 0.15.5 | MIT OR Apache-2.0 |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 |
+| `hashlink` | 0.12.3 | MIT OR Apache-2.0 |
 | `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |
 | `html5ever` | 0.40.1 | MIT OR Apache-2.0 |
@@ -190,7 +214,9 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `idna` | 1.1.0 | MIT OR Apache-2.0 |
 | `idna_adapter` | 1.2.2 | Apache-2.0 OR MIT |
 | `image` | 0.25.10 | MIT OR Apache-2.0 |
+| `image-webp` | 0.2.5 | MIT OR Apache-2.0 |
 | `indexmap` | 2.14.2 | Apache-2.0 OR MIT |
+| `inout` | 0.1.4 | MIT OR Apache-2.0 |
 | `ipnet` | 2.12.3 | MIT OR Apache-2.0 |
 | `itertools` | 0.15.0 | MIT OR Apache-2.0 |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
@@ -207,6 +233,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `libloading` | 0.8.9 | ISC |
 | `libm` | 0.2.16 | MIT |
 | `libredox` | 0.1.25 | MIT |
+| `libsqlite3-sys` | 0.41.0 | MIT |
 | `linebender_resource_handle` | 0.1.1 | Apache-2.0 OR MIT |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `linux-raw-sys` | 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -214,7 +241,10 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `litrs` | 1.1.0 | MIT OR Apache-2.0 |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 |
 | `log` | 0.4.35 | MIT OR Apache-2.0 |
+| `lopdf` | 0.42.0 | MIT |
+| `lru-slab` | 0.1.3 | MIT OR Apache-2.0 OR Zlib |
 | `markup5ever` | 0.40.0 | MIT OR Apache-2.0 |
+| `md-5` | 0.10.6 | MIT OR Apache-2.0 |
 | `memchr` | 2.8.4 | Unlicense OR MIT |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 |
 | `memoffset` | 0.9.1 | MIT |
@@ -268,6 +298,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `parking_lot` | 0.12.5 | MIT OR Apache-2.0 |
 | `parking_lot_core` | 0.9.12 | MIT OR Apache-2.0 |
 | `parlance` | 0.1.2 | Apache-2.0 OR MIT |
+| `pdf-extract` | 0.12.1 | MIT |
 | `peniko` | 0.6.1 | Apache-2.0 OR MIT |
 | `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 |
 | `petgraph` | 0.8.3 | MIT OR Apache-2.0 |
@@ -286,8 +317,10 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `poll-promise` | 0.3.0 | MIT OR Apache-2.0 |
 | `polling` | 3.12.0 | Apache-2.0 OR MIT |
 | `polycool` | 0.4.0 | MIT OR Apache-2.0 |
+| `pom` | 1.1.0 | MIT |
 | `portable-atomic` | 1.15.0 | Apache-2.0 OR MIT |
 | `portable-atomic-util` | 0.2.8 | Apache-2.0 OR MIT |
+| `postscript` | 0.14.1 | Apache-2.0/MIT |
 | `potential_utf` | 0.1.6 | Unicode-3.0 |
 | `precomputed-hash` | 0.1.1 | MIT |
 | `proc-macro-crate` | 3.5.0 | MIT OR Apache-2.0 |
@@ -296,8 +329,15 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `pxfm` | 0.1.30 | BSD-3-Clause OR Apache-2.0 |
 | `quick-error` | 2.0.1 | MIT/Apache-2.0 |
 | `quick-xml` | 0.41.0 | MIT |
+| `quinn` | 0.11.12 | MIT OR Apache-2.0 |
+| `quinn-proto` | 0.11.19 | MIT OR Apache-2.0 |
+| `quinn-udp` | 0.5.16 | MIT OR Apache-2.0 |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 |
 | `r-efi` | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
+| `rand` | 0.10.4 | MIT OR Apache-2.0 |
+| `rand_core` | 0.10.1 | MIT OR Apache-2.0 |
+| `rand_pcg` | 0.10.3 | MIT OR Apache-2.0 |
+| `rangemap` | 1.9.0 | MIT/Apache-2.0 |
 | `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | `read-fonts` | 0.46.0 | MIT OR Apache-2.0 |
 | `redox_syscall` | 0.4.1 | MIT |
@@ -311,6 +351,8 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `rquickjs` | 0.15.0 | MIT |
 | `rquickjs-core` | 0.15.0 | MIT |
 | `rquickjs-sys` | 0.15.0 | MIT |
+| `rsqlite-vfs` | 0.2.0 | MIT |
+| `rusqlite` | 0.44.0 | MIT |
 | `rustc-hash` | 1.1.0 | Apache-2.0/MIT |
 | `rustc-hash` | 2.1.4 | Apache-2.0 OR MIT |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
@@ -337,9 +379,10 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `serde` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_core` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_derive` | 1.0.229 | MIT OR Apache-2.0 |
-| `serde_json` | 1.0.156 | MIT OR Apache-2.0 |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
 | `serde_repr` | 0.1.21 | MIT OR Apache-2.0 |
 | `servo_arc` | 0.5.0 | MIT OR Apache-2.0 |
+| `sha2` | 0.10.9 | MIT OR Apache-2.0 |
 | `shlex` | 2.0.1 | MIT OR Apache-2.0 |
 | `signal-hook` | 0.3.18 | Apache-2.0/MIT |
 | `signal-hook-mio` | 0.2.5 | MIT OR Apache-2.0 |
@@ -357,10 +400,12 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `smithay-clipboard` | 0.7.3 | MIT |
 | `smol_str` | 0.2.2 | MIT OR Apache-2.0 |
 | `socket2` | 0.6.5 | MIT OR Apache-2.0 |
+| `sqlite-wasm-rs` | 0.7.0 | MIT |
 | `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 |
 | `static_assertions` | 1.1.0 | MIT OR Apache-2.0 |
 | `string_cache` | 0.11.0 | MIT OR Apache-2.0 |
 | `string_cache_codegen` | 0.11.2 | MIT OR Apache-2.0 |
+| `stringprep` | 0.1.5 | MIT/Apache-2.0 |
 | `subtle` | 2.6.1 | BSD-3-Clause |
 | `syn` | 2.0.119 | MIT OR Apache-2.0 |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 |
@@ -375,6 +420,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 |
 | `tiff` | 0.11.3 | MIT |
 | `tinystr` | 0.8.5 | Unicode-3.0 |
+| `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT |
 | `tokio` | 1.54.1 | MIT |
 | `tokio-rustls` | 0.26.6 | MIT OR Apache-2.0 |
 | `tokio-util` | 0.7.20 | MIT |
@@ -390,10 +436,15 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `tracing-core` | 0.1.36 | MIT |
 | `tree_magic_mini` | 3.2.2 | MIT |
 | `try-lock` | 0.2.5 | MIT |
+| `ttf-parser` | 0.25.1 | MIT OR Apache-2.0 |
 | `type-map` | 0.5.1 | MIT/Apache-2.0 |
+| `type1-encoding-parser` | 0.1.1 | MIT |
+| `typenum` | 1.20.1 | MIT OR Apache-2.0 |
 | `uds_windows` | 1.2.1 | MIT |
+| `unicode-bidi` | 0.3.18 | MIT OR Apache-2.0 |
 | `unicode-general-category` | 1.1.0 | Apache-2.0 |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| `unicode-normalization` | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `unicode-properties` | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `unicode-script` | 0.5.9 | MIT OR Apache-2.0 |
 | `unicode-segmentation` | 1.13.3 | MIT OR Apache-2.0 |
@@ -403,6 +454,7 @@ This project itself is AGPL-3.0-or-later (`LICENSE`).
 | `utf8_iter` | 1.1.0 | Apache-2.0 OR MIT |
 | `utf_types` | 1.0.0 | Apache-2.0 OR MIT |
 | `uuid` | 1.29.3 | Apache-2.0 OR MIT |
+| `vcpkg` | 0.2.15 | MIT/Apache-2.0 |
 | `vello_common` | 0.4.0 | Apache-2.0 OR MIT |
 | `vello_cpu` | 0.4.0 | Apache-2.0 OR MIT |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 |
