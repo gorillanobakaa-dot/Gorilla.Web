@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]            # a branch is tested by its pull request; push + pull_request ran every commit twice (P59)
   pull_request:
+
+concurrency:                   # a newer commit of a pull request replaces its older run; a main run is never replaced
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -52,7 +57,7 @@ jobs:
 
   # The programs Gorilla OpenCode carries: one file each, for an Intel or AMD computer.
   programs:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
