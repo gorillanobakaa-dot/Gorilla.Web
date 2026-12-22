@@ -95,9 +95,8 @@ jobs:
         shell: bash
         run: |
           cd target/${{ matrix.target }}/release
-          for f in gorilla-web gorilla-web.exe; do
-            if [ -f "$f" ]; then python3 -c 'import hashlib,sys; n=sys.argv[1]; print(hashlib.sha256(open(n,"rb").read()).hexdigest()+"  "+n)' "$f" >> SHA256SUMS; fi
-          done
+          # Git Bash on Windows says `[ -f gorilla-web ]` is true when only gorilla-web.exe exists; Python checks the real name
+          python3 -c 'import hashlib,os; [print(hashlib.sha256(open(n,"rb").read()).hexdigest()+"  "+n) for n in ("gorilla-web","gorilla-web.exe") if n in os.listdir(".")]' >> SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
