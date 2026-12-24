@@ -28,6 +28,9 @@ pub const DEFAULT_USER_AGENT: &str = firefox!("Macintosh; Intel Mac OS X 10.15")
 #[cfg(not(any(windows, target_os = "macos")))]
 pub const DEFAULT_USER_AGENT: &str = firefox!("X11; Linux x86_64");
 
+/// The same Firefox version on a phone: many sites answer with a simpler page. Only when chosen.
+pub const PHONE_USER_AGENT: &str = "Mozilla/5.0 (Android 14; Mobile; rv:161.0) Gecko/161.0 Firefox/161.0";
+
 /// Sent with every request. `Accept-Encoding` is added by the HTTP library and lists
 /// exactly what it can decode.
 const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";

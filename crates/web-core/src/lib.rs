@@ -10,7 +10,7 @@ use url::Url;
 pub use web_cache::{CacheStats, CookieStats};
 pub use web_extract::{Block, Form, FormField, ImageInfo, Kind, LINK_START};
 use web_net::{Client, Limits, Page};
-pub use web_net::DEFAULT_USER_AGENT;
+pub use web_net::{DEFAULT_USER_AGENT, PHONE_USER_AGENT};
 use web_policy::{Failure, Policy, Status};
 pub use web_net::Download;
 use web_search::words::{fold, is_common, plain_words};
@@ -973,15 +973,34 @@ fn check_content(html: &str, blocks: &[Block]) -> Result<(), Failure> {
     Ok(())
 }
 
+fn var(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// `gorilla-web-data` beside the program, when that folder exists.
+fn portable_dir() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok()?.parent()?.join("gorilla-web-data");
+    beside.is_dir().then_some(beside)
+}
+
+/// The window's settings file. Not in the cache folder: systems and people empty that one.
+pub fn settings_file() -> Option<PathBuf> {
+    let folder = if let Some(dir) = portable_dir() {
+        dir
+    } else if cfg!(windows) {
+        var("LOCALAPPDATA")?.join("Gorilla.Web")
+    } else if cfg!(target_os = "macos") {
+        var("HOME")?.join("Library/Application Support/gorilla-web")
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))?.join("gorilla-web")
+    };
+    Some(folder.join("settings.txt"))
+}
+
 /// `GORILLA_WEB_CACHE`, else `gorilla-web-data` beside the program when that folder
 /// exists (portable use), else the user's cache folder.
 pub fn cache_dir() -> Option<PathBuf> {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(dir) = var("GORILLA_WEB_CACHE") {
-        return Some(dir);
-    }
-    let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("gorilla-web-data")));
-    if let Some(dir) = beside.filter(|d| d.is_dir()) {
+    if let Some(dir) = var("GORILLA_WEB_CACHE").or_else(portable_dir) {
         return Some(dir);
     }
     if cfg!(windows) {
