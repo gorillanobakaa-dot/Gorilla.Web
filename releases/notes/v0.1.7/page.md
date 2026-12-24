@@ -1,3 +1,5 @@
+# Gorilla.Web: a small web reader for people and language models
+
 ## What this is
 
 Gorilla.Web is a small program that searches and reads the web as plain text. Version 0.1.7 gives its window a settings page, a Home button, and a way on from every page.
