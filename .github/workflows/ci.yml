@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]            # a branch is tested by its pull request; push + pull_request ran every commit twice (P59)
   pull_request:
+
+concurrency:                   # a newer commit of a pull request replaces its older run; a main run is never replaced
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -52,7 +57,7 @@ jobs:
 
   # The programs Gorilla OpenCode carries: one file each, for an Intel or AMD computer.
   programs:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -113,6 +118,20 @@ jobs:
             target/${{ matrix.target }}/release/gorilla-web-window
             target/${{ matrix.target }}/release/gorilla-web-window.exe
           if-no-files-found: error
+
+  # The rule on main asks for a check named just `programs`; GitHub names the three above `programs (...)`.
+  # This one passes only when all three passed: a failed, cancelled or skipped one fails it.
+  programs-all:
+    name: programs
+    needs: programs
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All three programs were built and ran
+        env:
+          RESULT: ${{ needs.programs.result }}
+        run: echo "programs = $RESULT"; test "$RESULT" = success
 
   # The window on Linux, opened on a virtual screen.
   window:
