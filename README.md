@@ -49,16 +49,24 @@ loaded on demand, simple forms can be sent (`f1 q=rust`), and cookies stay off u
 ![A search in the Gorilla.Web window](docs/img/v0.1.6/search.png)
 
 `gorilla-web-window` is a second program, for people: one bar for an address or words, Back,
-Forward, Reload, and the page as text with clickable links. `gorilla-web-window example.com` opens
+Forward, Home, Reload, Settings, and the page as text with clickable links. `gorilla-web-window example.com` opens
 there. Hovering a link shows where it leads; a right click saves it to Downloads or opens it in your
 usual browser. Alt with the left or right arrow goes back and forward, F5 reloads, Ctrl+L goes to
-the bar, Ctrl with + or - changes the size, Esc stops loading. `GORILLA_WEB_LANG=ro` gives Romanian.
+the bar, Alt+Home goes to the first screen, Ctrl with + or - changes the size, Esc stops loading. A page that does not
+open has a button that opens it in your usual browser. `GORILLA_WEB_LANG=ro` gives Romanian.
+
+**Settings** holds four choices: text size, search engine, cookies, and light or dark colours. Under
+"More" is the user agent: Firefox on a computer, Firefox on a phone, or your own text. Each choice works
+at once and is kept in one small text file, `settings.txt`, in `%LOCALAPPDATA%\Gorilla.Web` on Windows,
+`~/.config/gorilla-web` on Linux and `~/Library/Application Support/gorilla-web` on a Mac (or in
+`gorilla-web-data` beside the program). No address, search or history is written there.
+`gorilla-web-window --settings` starts on that page.
 
 It draws with OpenGL 2.0 or newer; without it, it says so and names `gorilla-web open`. It saves no
-history or settings (pages go to the same cache as for the commands). Cookies are off until you press the button. Like the terminal
+history (pages go to the same cache as for the commands). Cookies are off until you turn them on in Settings. Like the terminal
 view it is a person's tool, so it also asks `naver`. A picture or a download starts only with your
-click, and there are no forms. Right-to-left writing (Arabic, Hebrew) is shown wrongly: letters unjoined and in
-the wrong order; use `fetch` or the terminal view for it. It is larger than `gorilla-web` (about 15 MB on Windows) and, on Linux, needs
+click. Right-to-left writing (Arabic, Hebrew) is shown wrongly: letters unjoined and in
+the wrong order; use `fetch` or the terminal view for it. It is larger than `gorilla-web` (21 MB against 15 MB on Windows) and, on Linux, needs
 the system's graphics libraries, so it is not part of the static build.
 
 ## Token limit
@@ -165,7 +173,7 @@ Accept-Encoding: zstd, gzip, deflate, br
 ```
 
 The string is in one place (`crates/web-net`) and its version is updated by hand with a new build.
-`--user-agent` or `GORILLA_WEB_USER_AGENT` replaces it. The program is not Firefox: its script
+`--user-agent`, `GORILLA_WEB_USER_AGENT` or the window's Settings replace it. The program is not Firefox: its script
 engine, TLS and HTTP behavior are not Firefox's, and scripts can tell. It does not imitate them
 further. It never changes identity after a refusal and never uses a crawler's name.
 
