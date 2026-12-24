@@ -1,0 +1,129 @@
+# Builds each installer, installs it for real on its own system, checks it, and removes it again. A pull request that
+# touches the packaging is tested the same way. The run on main carries the files and proofs a release publishes.
+name: release-candidate
+on:
+  push:
+    branches: [main]
+    paths: &paths [Cargo.toml, Cargo.lock, 'packaging/**', '.github/fieldkit-release.yaml', '.github/verify-install*', '.github/workflows/release-candidate.yml']
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: windows-x86_64, os: windows-latest, triple: x86_64-pc-windows-msvc}
+          # The oldest system still served decides the C library: Ubuntu 22.04 and Debian 12 or newer.
+          - {target: debian-x86_64, os: ubuntu-latest, triple: x86_64-unknown-linux-gnu, container: 'ubuntu:22.04'}
+          - {target: macos-x86_64, os: macos-15-intel, triple: x86_64-apple-darwin}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || null }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      MACOSX_DEPLOYMENT_TARGET: '10.13'
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      BIN: target/${{ matrix.triple }}/release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - if: matrix.container
+        run: |
+          apt-get update && apt-get install -y ca-certificates curl gcc g++ libc6-dev
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup target add ${{ matrix.triple }}
+      - run: cargo build --release --locked --target ${{ matrix.triple }} -p web-cli -p web-window
+      - id: version
+        run: echo "version=$("$BIN/gorilla-web" --version | tr -d '\r' | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DBinDir=$pwd\$env:BIN" "/DOutDir=$pwd\out" packaging\windows\gorilla-web.iss
+          exit $LASTEXITCODE
+      - if: runner.os == 'Linux'
+        run: bash packaging/linux/build-deb.sh "$BIN" "${{ steps.version.outputs.version }}" out
+      - if: runner.os == 'macOS'
+        run: bash packaging/macos/build-pkg.sh "$BIN" "${{ steps.version.outputs.version }}" out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installer-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: windows-x86_64, os: windows-latest}
+          - {target: debian-x86_64, os: ubuntu-latest, container: 'debian:stable'}
+          - {target: macos-x86_64, os: macos-15-intel}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || null }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - if: matrix.container
+        run: apt-get update && apt-get install -y ca-certificates git python3 python3-yaml python3-venv
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: gorillanobakaa-dot/Gorilla.Fieldkit
+          ref: 1a3d1c877c3d24b28faf52b56f006c19df8d76cc   # v0.12.0: the installer checklist and the proof recorder
+          path: .fieldkit
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: installer-${{ matrix.target }}
+          path: candidate
+      - if: runner.os != 'Linux'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install, use, remove and check
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          case "$TARGET" in
+            windows-x86_64) check=(pwsh -NoProfile -File .github/verify-install.ps1) ;;
+            debian-x86_64) check=(bash .github/verify-install-debian.sh) ;;
+            macos-x86_64) check=(bash .github/verify-install-macos.sh) ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then   # a proof is recorded only for a commit of main
+            files=(candidate/*)
+            FIELDKIT_INSTALLER="$PWD/${files[0]}" FIELDKIT_VERSION="$version" "${check[@]}"
+            exit
+          fi
+          python=python3
+          if [ "$TARGET" = debian-x86_64 ]; then git config --global --add safe.directory "$PWD"
+          else python=python; python -m pip install -q -e .fieldkit; fi
+          PYTHONPATH="$PWD/.fieldkit" "$python" -m fieldkit.method.installproof --target "$TARGET" --version "$version" \
+            --directory candidate --cover-directory --output proof/proof.json -- "${check[@]}"
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: install-proof-${{ matrix.target }}
+          path: proof/proof.json
+          if-no-files-found: error

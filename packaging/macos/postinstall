@@ -1,0 +1,21 @@
+#!/bin/bash
+# Runs as root after the .pkg copied its files: older copies aside, a Desktop icon and a Dock entry for the person
+# at the screen. What it does is in /var/log/install.log with the prefix "gorilla-web:".
+KEEP="/usr/local/bin"
+@NO_SHADOW@
+gorilla_no_shadow "@VERSION@"
+APP="/Applications/Gorilla.Web.app"
+USER_NAME="$(stat -f %Su /dev/console 2>/dev/null)"
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = root ]; then USER_NAME="${SUDO_USER:-}"; fi
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = root ]; then echo "gorilla-web: nobody at the screen; no Desktop icon"; exit 0; fi
+HOME_DIR="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+[ -d "$HOME_DIR" ] || exit 0
+desk="$HOME_DIR/Desktop/Gorilla.Web"
+if [ -L "$desk" ] || [ ! -e "$desk" ]; then sudo -u "$USER_NAME" ln -sfn "$APP" "$desk" && echo "gorilla-web: Desktop icon made"; fi
+if ! sudo -u "$USER_NAME" defaults read com.apple.dock persistent-apps 2>/dev/null | grep -q "Gorilla.Web.app"; then
+  sudo -u "$USER_NAME" defaults write com.apple.dock persistent-apps -array-add \
+    "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>file://$APP/</string><key>_CFURLStringType</key><integer>15</integer></dict></dict></dict>" \
+    && echo "gorilla-web: added to the Dock"
+  killall Dock 2>/dev/null
+fi
+exit 0

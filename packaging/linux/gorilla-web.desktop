@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Gorilla.Web
+Comment=Read and search the web as plain text
+Exec=gorilla-web-window %u
+Icon=gorilla-web
+Terminal=false
+StartupWMClass=org.gorilla.Web
+Categories=Network;WebBrowser;
+Keywords=web;search;browser;text;
