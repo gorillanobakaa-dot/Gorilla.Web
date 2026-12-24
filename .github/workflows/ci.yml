@@ -119,6 +119,20 @@ jobs:
             target/${{ matrix.target }}/release/gorilla-web-window.exe
           if-no-files-found: error
 
+  # The rule on main asks for a check named just `programs`; GitHub names the three above `programs (...)`.
+  # This one passes only when all three passed: a failed, cancelled or skipped one fails it.
+  programs-all:
+    name: programs
+    needs: programs
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All three programs were built and ran
+        env:
+          RESULT: ${{ needs.programs.result }}
+        run: echo "programs = $RESULT"; test "$RESULT" = success
+
   # The window on Linux, opened on a virtual screen.
   window:
     runs-on: ubuntu-latest
