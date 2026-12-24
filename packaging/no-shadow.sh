@@ -2,7 +2,7 @@
 # Other copies of the programs, on PATH or in a person's own folders, get the ending .replaced-by-VERSION. Nothing is
 # deleted. $KEEP lists the folders the package itself filled.
 gorilla_no_shadow() {
-  gns_dirs="$(printf '%s' "$PATH" | tr ':' '\n'; ls -d /home/*/.local/bin /Users/*/.local/bin /root/.local/bin 2>/dev/null)"
+  gns_dirs="$(printf '%s\n' "$PATH" | tr ':' '\n'; ls -d /home/*/.local/bin /Users/*/.local/bin /root/.local/bin 2>/dev/null || true)"
   printf '%s\n' "$gns_dirs" | while IFS= read -r gns_d; do
     [ -n "$gns_d" ] && gns_d="$(cd "$gns_d" 2>/dev/null && pwd -P)" || continue
     case " $KEEP " in *" $gns_d "*) continue ;; esac
