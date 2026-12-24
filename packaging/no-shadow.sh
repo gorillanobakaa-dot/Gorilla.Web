@@ -1,8 +1,8 @@
 # gorilla_no_shadow VERSION: a new install is never hidden by an old copy. POSIX sh, runs as root after the install.
 # Other copies of the programs, on PATH or in a person's own folders, get the ending .replaced-by-VERSION. Nothing is
-# deleted. $KEEP lists the folders the package itself filled.
+# deleted. apt runs this with a PATH without /usr/local/bin, so it is named here. $KEEP lists the folders the package itself filled.
 gorilla_no_shadow() {
-  gns_dirs="$(printf '%s\n' "$PATH" | tr ':' '\n'; ls -d /home/*/.local/bin /Users/*/.local/bin /root/.local/bin 2>/dev/null || true)"
+  gns_dirs="$(printf '%s\n' "/usr/local/bin:$PATH" | tr ':' '\n'; ls -d /home/*/.local/bin /Users/*/.local/bin /root/.local/bin 2>/dev/null || true)"
   printf '%s\n' "$gns_dirs" | while IFS= read -r gns_d; do
     [ -n "$gns_d" ] && gns_d="$(cd "$gns_d" 2>/dev/null && pwd -P)" || continue
     case " $KEEP " in *" $gns_d "*) continue ;; esac
