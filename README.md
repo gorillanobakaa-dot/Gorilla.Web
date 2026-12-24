@@ -5,6 +5,17 @@ search, fetch and download tools. It returns a page or a result list within a to
 person can use it from a terminal. It runs page scripts in a small engine of its own. It is an
 early part of a larger plan, not a finished browser.
 
+## Install
+
+Take one file from the [newest release](https://github.com/gorillanobakaa-dot/Gorilla.Web/releases/latest).
+It installs both programs, an entry with an icon in the menus, and an uninstaller.
+
+| System | File |
+|---|---|
+| Windows 10 or 11 (64-bit) | `gorilla-web-VERSION-windows-x86_64-setup.exe`, no administrator needed |
+| Debian 12, Ubuntu 22.04 or newer | `gorilla-web_VERSION_amd64.deb`: `sudo apt install ./gorilla-web_VERSION_amd64.deb` |
+| Mac with an Intel processor, macOS 10.13 or newer | `gorilla-web-VERSION-mac-10.13-x86_64.pkg` |
+
 ## Commands
 
 ```
@@ -29,10 +40,13 @@ Downloads, `/word` finds in the page, `b` opens the page or search in your usual
 leaves. `F1` lists the keys. The text is English; `GORILLA_WEB_LANG=ro` makes it Romanian.
 
 Before a number is opened, the line above shows where it leads. Codes in a page that a terminal
-would obey are dropped. Menus and other page furniture are left out, with their links. There are no
-pictures, forms or sign-ins.
+would obey are dropped. Menus and other page furniture are left out, with their links. Pictures are
+loaded on demand, simple forms can be sent (`f1 q=rust`), and cookies stay off until you type
+`cookies`. There are no sign-ins or videos.
 
 ## Window
+
+![A search in the Gorilla.Web window](docs/img/v0.1.6/search.png)
 
 `gorilla-web-window` is a second program, for people: one bar for an address or words, Back,
 Forward, Reload, and the page as text with clickable links. `gorilla-web-window example.com` opens
@@ -41,9 +55,9 @@ usual browser. Alt with the left or right arrow goes back and forward, F5 reload
 the bar, Ctrl with + or - changes the size, Esc stops loading. `GORILLA_WEB_LANG=ro` gives Romanian.
 
 It draws with OpenGL 2.0 or newer; without it, it says so and names `gorilla-web open`. It saves no
-history, cookies or settings (pages go to the same cache as for the commands). Like the terminal
-view it is a person's tool, so it also asks `naver`. There are no pictures, forms or downloads
-without your click. Right-to-left writing (Arabic, Hebrew) is shown wrongly: letters unjoined and in
+history or settings (pages go to the same cache as for the commands). Cookies are off until you press the button. Like the terminal
+view it is a person's tool, so it also asks `naver`. A picture or a download starts only with your
+click, and there are no forms. Right-to-left writing (Arabic, Hebrew) is shown wrongly: letters unjoined and in
 the wrong order; use `fetch` or the terminal view for it. It is larger than `gorilla-web` (about 15 MB on Windows) and, on Linux, needs
 the system's graphics libraries, so it is not part of the static build.
 
@@ -125,7 +139,8 @@ rules; at most 100 MiB and 600 s unless `--max-bytes` and `--timeout` say otherw
 
 ## Network rules
 
-- GET only (page scripts too). No cookies sent, no proxy from the environment, no referrer.
+- GET only (page scripts too), except a form that you send; agents need `--allow-post`. No cookies unless
+  `--cookies` turns them on, no proxy from the environment, no referrer.
 - Only `http` and `https`; no credentials in URLs.
 - Loopback, private, link-local, multicast and reserved addresses are refused. The check covers
   address literals, every DNS answer (the connection uses only checked answers) and every
@@ -212,7 +227,7 @@ No third-party parser code was copied; the parsers are written here.
 
 Responses are saved for `more` in `GORILLA_WEB_CACHE`, else `gorilla-web-data` beside the program
 if that folder exists (portable use), else the user cache folder
-(`%LOCALAPPDATA%\Gorilla.Web\cache` on Windows). At most 200 entries are kept. Saved search
+(`%LOCALAPPDATA%\Gorilla.Web\cache` on Windows). At most 2,000 entries and 512 MiB are kept. Saved search
 results include the query, in plain text. Pages sent with `Cache-Control: no-store` are not saved;
 use `fetch URL --from <next>` for their rest.
 
@@ -258,7 +273,7 @@ programs.
   no tokenizer for its current models, so exact counts could cover some vendors only; each table
   adds megabytes to the program and goes out of date with the next model.
 - **Signed checksums.** CI writes `SHA256SUMS` beside each program, which detects a damaged or
-  swapped file. It is not a signature. There is no release to sign yet, and a signing key kept on
+  swapped file. It is not a signature. The releases are unsigned too: a signing key kept on
   GitHub would prove only that GitHub built the file. A signature needs a key the owner holds.
 
 ## Build

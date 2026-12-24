@@ -1,0 +1,5 @@
+Gorilla.Web is installed.
+
+To keep it on the taskbar: open the Start menu, find Gorilla.Web, right-click it, choose Pin to taskbar.
+
+In a terminal: gorilla-web --help

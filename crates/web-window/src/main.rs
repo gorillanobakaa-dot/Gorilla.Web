@@ -616,8 +616,14 @@ fn main() -> ExitCode {
         words.remove(0);
     }
     let romanian = romanian();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icons/gorilla-web-128.png"))
+        .expect("the icon in the program is a PNG");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Gorilla.Web").with_inner_size([900.0, 700.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Gorilla.Web")
+            .with_app_id("org.gorilla.Web") // the same as StartupWMClass in packaging/linux/gorilla-web.desktop
+            .with_icon(icon)
+            .with_inner_size([900.0, 700.0]),
         ..Default::default()
     };
     let drawn = eframe::run_native(

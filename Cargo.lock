@@ -4773,7 +4773,7 @@ dependencies = [
 
 [[package]]
 name = "web-budget"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4783,7 +4783,7 @@ dependencies = [
 
 [[package]]
 name = "web-cache"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "web-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "crossterm",
  "image",
@@ -4808,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "web-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4825,7 +4825,7 @@ dependencies = [
 
 [[package]]
 name = "web-extract"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "pdf-extract",
  "scraper",
@@ -4835,7 +4835,7 @@ dependencies = [
 
 [[package]]
 name = "web-index"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "web-extract",
@@ -4843,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "web-js"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ego-tree",
  "libc",
@@ -4858,7 +4858,7 @@ dependencies = [
 
 [[package]]
 name = "web-net"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -4877,14 +4877,14 @@ dependencies = [
 
 [[package]]
 name = "web-policy"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "url",
 ]
 
 [[package]]
 name = "web-search"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "scraper",
  "serde_json",
@@ -4915,7 +4915,7 @@ dependencies = [
 
 [[package]]
 name = "web-view"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "tokio",
  "web-core",
@@ -4924,7 +4924,7 @@ dependencies = [
 
 [[package]]
 name = "web-window"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "eframe",
  "image",

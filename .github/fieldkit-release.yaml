@@ -1,0 +1,23 @@
+schema: 1
+headline: 'Gorilla.Web: a small web reader for people and language models'
+who_for: 'It searches and reads the web as plain text, in a small window or a terminal, on Windows, Linux and Mac, including old laptops.'
+distribution: installers
+targets:
+  windows-x86_64:
+    platform: windows
+    arch: x86_64
+    installer: 'gorilla-web-{version}-windows-x86_64-setup\.exe'
+    workflow: .github/workflows/release-candidate.yml
+    kind: windows
+  debian-x86_64:
+    platform: debian
+    arch: x86_64
+    installer: 'gorilla-web_{version}_amd64\.deb'
+    workflow: .github/workflows/release-candidate.yml
+    kind: deb
+  macos-x86_64:
+    platform: macos
+    arch: x86_64
+    installer: 'gorilla-web-{version}-mac-10\.13-x86_64\.pkg'
+    workflow: .github/workflows/release-candidate.yml
+    kind: macos
